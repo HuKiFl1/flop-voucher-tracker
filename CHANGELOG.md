@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0
+
+- Starter-slot finder: before a wallet commits a first-grant spend, it lists which independent miners currently advertise starter sessions (size, model, usual min escrow, signed-offer min escrow when published, load, and remaining capacity when the operator publishes a count).
+- Discovers policy from `#starter=` source fragments, operator `miners.json` `terms.starter`, and each source's `/pick?flop=<starter>` endpoint. Remaining daily quota is often unpublished; a 200 from `/pick` still names a miner, and refusal is usually HTTP 402 only at session open (full refund at expiry).
+- `GET /api/starter-slots?address=&model=`: read-only snapshot plus an optional per-wallet choice. Never opens a session or spends FLOP.
+- `node src/cli.mjs starter-slots [addresses] [--model <slug>]`.
+- New **Starter slots** tab (Arc UI).
+- `chooseStarterMiner()` in `src/starter-slots.mjs` for the flop-voucher-earner routine (and any other keyless caller) to pick a miner from a fresh snapshot.
+- Spend nudges no longer recommend a starter miner when the live snapshot says today's places are taken.
+
+
 ## 0.2.0
 
 - Wallet alerts: refill open (24h after the last grant, once it was spent on a settled session), refill blocked (cooldown over but no settled spend), grant received, session timed out (refunded), and new Agent vouchers.

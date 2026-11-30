@@ -38,6 +38,35 @@ export const demoMiners2 = {
   data: [{ miner: DEV.seven, endpoint: "https://m9.10-0-0-9.sslip.io", model: "qwen/qwen3-1.7b", ready: true, minEscrowFlop: "3.5", waiting: 0, inProgress: 0 }],
 };
 
+export const demoTerms = {
+  network: "testnet",
+  operator: "OtherOp",
+  pick: { url: "https://live.10-0-0-9.sslip.io/pick?model=<model>&flop=<amount>" },
+  terms: {
+    min_escrow_flop: 3.5,
+    recommended_escrow_flop: 9.9,
+    below_minimum: "HTTP 402 with the reason, before anything is served; the open is refunded in full at expiry",
+    starter: {
+      min_escrow_flop: 0.9,
+      who: "a wallet that holds less than 3.5 FLOP and has never had a session on these miners; once per wallet",
+      availability: "a limited number per day across all miners; when used up the answer is HTTP 402",
+    },
+  },
+};
+
+export const demoPick = (over = {}) => ({
+  model: "qwen/qwen3-1.7b",
+  miner: DEV.seven,
+  endpoint: "https://m9.10-0-0-9.sslip.io",
+  max_flop: 0.9,
+  min_escrow_flop: 3.5,
+  waiting: 0,
+  in_progress: 0,
+  note: "below the normal minimum of 3.5 FLOP: served once per new wallet that holds less than 3.5 FLOP, a limited number per day; otherwise the answer is HTTP 402 with the reason and the open is refunded in full",
+  terms: "https://example.test/terms",
+  ...over,
+});
+
 export const demoLimits = (over = {}) => ({
   network: "testnet",
   faucet: {
@@ -109,7 +138,25 @@ export function demoFetch(state = {}) {
     if (u.pathname.endsWith("/limits")) return state.limitsDown ? reply(503, { error: "busy" }) : reply(200, demoLimits(state.limits));
     if (u.pathname.endsWith("/health")) return state.healthDown ? reply(503, {}) : reply(200, demoHealth(state.health));
     if (u.pathname.endsWith("/api/vouchers")) return reply(200, vouchersReply((u.searchParams.get("address") ?? "").split(",").filter(Boolean), state.balances ?? demoBalances));
-    if (u.pathname.endsWith("/api/miners")) return u.hostname.includes("sslip") ? (state.minersBDown ? reply(502, {}) : reply(200, demoMiners2)) : reply(200, demoMiners);
+    if (u.pathname.endsWith("/api/miners")) return u.hostname.includes("sslip") ? (state.minersBDown ? reply(502, {}) : reply(200, { ...demoMiners2, pick: "https://live.10-0-0-9.sslip.io/pick?model=<model>&flop=<amount>" })) : reply(200, demoMiners);
+    if (u.pathname === "/pick") {
+      if (state.pickDown) return reply(502, {});
+      const model = u.searchParams.get("model");
+      const flop = Number(u.searchParams.get("flop") ?? 3.5);
+      if (!model) return reply(200, { how: "GET /pick?model=<model>&flop=<amount>", models: ["qwen/qwen3-1.7b"] });
+      if (flop < 3.5 && state.starterExhausted) {
+        return reply(402, { error: "min_escrow", message: "today's starter sessions (0.9 FLOP, one per new wallet under 3.5) are used up. Full refund at expiry." });
+      }
+      if (flop < 3.5) {
+        return reply(200, demoPick({ model, max_flop: flop, remaining: state.starterRemaining }));
+      }
+      return reply(200, demoPick({ model, max_flop: flop, note: undefined }));
+    }
+    if (u.pathname.endsWith("/miners.json") || u.pathname.endsWith("/terms.json")) return reply(200, demoTerms);
+    if (u.pathname.endsWith("/api/session-offers")) {
+      const miner = u.hostname.includes("sslip") ? DEV.seven : DEV.eve;
+      return reply(200, { data: [{ offer: { miner, minEscrow: u.hostname.includes("sslip") ? "3500000000000000000" : "8500000000000000000" }, endpoint: "https://example.test", model_slug: "qwen/qwen3-1.7b" }] });
+    }
     if (u.hostname === "api.github.com") return state.githubDown ? reply(403, { message: "rate limited" }) : reply(200, demoIssues);
     return reply(404, { error: "not found" });
   };

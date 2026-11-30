@@ -11,6 +11,10 @@ import {
   normalizeVouchers, faucetStatus, pushHistory, stateChanges, uptimePct, stuckClaimReports,
   normalizeMiners, mergeMiners, operatorConcentration, nudge, FIRST_ELIGIBLE_BLOCK,
 } from "../src/core.mjs";
+import {
+  parseMinerSource, derivePickUrl, extractStarterPolicy, normalizePick,
+  buildStarterSlots, chooseStarterMiner, presentSlots,
+} from "../src/starter-slots.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -21,12 +25,9 @@ export function defaultConfig(env = process.env) {
     faucetUrl: (env.FLOP_FAUCET_URL ?? "https://faucet.flop.network").replace(/\/$/, ""),
     voucherApi: (env.FLOP_VOUCHER_API ?? "https://flopmesh.com/api/vouchers").replace(/\/$/, ""),
     // Comma-separated miner list URLs. Append "#starter=0.9" to mark a source that serves one starter session per new wallet.
-    minerSources: (env.FLOP_MINER_SOURCES ?? "https://flopmesh.com/api/miners,https://live.138-201-203-184.sslip.io/api/miners#starter=0.9")
-      .split(",").map((s) => s.trim()).filter(Boolean).map((s) => {
-        const [url, frag = ""] = s.split("#");
-        const starter = Number(new URLSearchParams(frag).get("starter"));
-        return { url: url.replace(/\/$/, ""), starterMaxFlop: Number.isFinite(starter) && starter > 0 ? starter : null };
-      }),
+    // Optional fragment keys: terms=<miners.json url>, pick=<pick endpoint>.
+    minerSources: (env.FLOP_MINER_SOURCES ?? "https://flopmesh.com/api/miners,https://live.138-201-203-184.sslip.io/api/miners#starter=0.9&terms=https://raw.githubusercontent.com/Tayadesu/flop-testnet-miners/main/miners.json")
+      .split(",").map((s) => s.trim()).filter(Boolean).map(parseMinerSource).filter(Boolean),
     explorerUrl: (env.FLOP_EXPLORER_URL ?? "https://testnet.flopscan.io").replace(/\/$/, ""),
     issuesRepo: env.FLOP_ISSUES_REPO ?? "flop-labs/network",
     ownOperators: (env.OWN_OPERATORS ?? "").split(",").map((s) => s.trim()).filter(Boolean),
@@ -91,6 +92,64 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
   const vouchersRaw = cached(30_000, async (key) => {
     const r = await getJson(`${config.voucherApi}?address=${encodeURIComponent(key)}`);
     return { http: r.status, ...normalizeVouchers(r.json) };
+  }, now);
+
+  const slotsRaw = cached(15_000, async () => {
+    const miners = await minersRaw("miners");
+    const policies = [];
+    const picks = [];
+    const offerRows = [];
+
+    for (const src of config.minerSources) {
+      const list = await getJson(src.url).catch(() => ({ ok: false, status: 0, json: null }));
+      let policy = null;
+      if (src.termsUrl) {
+        const tdoc = await getJson(src.termsUrl).catch(() => ({ json: null }));
+        if (tdoc.json) policy = extractStarterPolicy(tdoc.json, { source: src.url, starterMaxFlop: src.starterMaxFlop });
+      }
+      if (!policy && list.json) {
+        policy = extractStarterPolicy(list.json, { source: src.url, starterMaxFlop: src.starterMaxFlop });
+      }
+      if (!policy && src.starterMaxFlop) {
+        policy = extractStarterPolicy({ terms: { starter: { min_escrow_flop: src.starterMaxFlop } } }, { source: src.url, starterMaxFlop: src.starterMaxFlop });
+      }
+      if (policy) {
+        policy.source = src.url;
+        if (src.termsUrl && !policy.termsUrl) policy.termsUrl = src.termsUrl;
+        policies.push({ source: src.url, policy });
+      }
+
+      const starterSize = policy?.starterMaxFlop ?? src.starterMaxFlop;
+      const pickBase = derivePickUrl(src.url, src.pickUrl || policy?.pickUrl);
+      if (pickBase && starterSize) {
+        const models = [...new Set(miners.filter((m) => m.source === src.url && m.model).map((m) => m.model))];
+        const targets = models.length ? models : [null];
+        for (const model of targets) {
+          let url;
+          if (pickBase.includes("<model>") || pickBase.includes("<amount>")) {
+            url = model
+              ? pickBase.replaceAll("<model>", encodeURIComponent(model)).replaceAll("<amount>", String(starterSize))
+              : `${pickBase.split("?")[0]}?flop=${encodeURIComponent(String(starterSize))}`;
+          } else {
+            const u = new URL(pickBase);
+            u.searchParams.set("flop", String(starterSize));
+            if (model) u.searchParams.set("model", model);
+            url = u.toString();
+          }
+          const r = await getJson(url).catch(() => ({ status: 0, json: null }));
+          picks.push({ source: src.url, model, probe: normalizePick(r.json, { status: r.status ?? 0, policy, source: src.url }) });
+        }
+      }
+
+      try {
+        const offersUrl = `${new URL(src.url).origin}/api/session-offers`;
+        const o = await getJson(offersUrl).catch(() => ({ json: null }));
+        if (Array.isArray(o.json?.data)) offerRows.push(...o.json.data);
+      } catch { /* ignore bad source URLs */ }
+    }
+
+    const slots = buildStarterSlots({ miners, policies, picks, offers: { data: offerRows } });
+    return { slots, policies, picks, miners };
   }, now);
 
   const reportsRaw = cached(15 * 60_000, async () => {
@@ -196,10 +255,11 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
 
   async function overview(addressParam, { own = true } = {}) {
     const { valid, invalid } = parseAddressList(addressParam);
-    const [f, miners, reports] = await Promise.all([
+    const [f, miners, reports, pack] = await Promise.all([
       faucet(),
       minersRaw("miners").catch(() => []),
       reportsRaw("reports").catch(() => ({ ok: false, reports: [] })),
+      slotsRaw("slots").catch(() => ({ slots: [] })),
     ]);
     let vouchers = { ok: true, accounts: [], summary: null, network: null, head: null };
     if (valid.length) vouchers = await vouchersRaw(valid.join(",")).catch((e) => ({ ok: false, error: String(e.message ?? e), accounts: [] }));
@@ -207,7 +267,7 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     const accounts = vouchers.accounts.map((a) => ({
       ...a,
       explorer: `${config.explorerUrl}/account/${a.address}`,
-      nudge: nudge(a, miners, { ownWallets, ownOperators: config.ownOperators, faucet: f, now: now() }),
+      nudge: nudge(a, miners, { ownWallets, ownOperators: config.ownOperators, faucet: f, now: now(), starterSlots: pack.slots }),
     }));
     const t = now();
     return {
@@ -222,6 +282,49 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
       reports,
       idleFlop: accounts.reduce((s, a) => s + (a.nudge.kind === "spend" ? a.freeFlop : 0), 0),
     };
+  }
+
+  async function starterSlots(addressParam = "", { model = null, own = true } = {}) {
+    const { valid, invalid } = parseAddressList(addressParam);
+    const [pack, vouchers] = await Promise.all([
+      slotsRaw("slots"),
+      valid.length ? vouchersRaw(valid.join(",")).catch(() => ({ accounts: [] })) : { accounts: [] },
+    ]);
+    let slots = pack.slots;
+    if (model) slots = slots.filter((s) => s.model === model);
+    const ownWallets = own ? valid : [];
+    const t = now();
+    const accounts = (vouchers.accounts ?? []).map((a) => {
+      const choice = chooseStarterMiner(slots, {
+        payer: a.address, freeFlop: a.freeFlop, agentVouchers: a.agentVouchers,
+        ownWallets, ownOperators: config.ownOperators, model, now: t,
+      });
+      return { address: a.address, freeFlop: a.freeFlop, agentVouchers: a.agentVouchers, choice };
+    });
+    const first = accounts[0] ?? null;
+    const body = presentSlots(slots, {
+      account: first ? { freeFlop: first.freeFlop, agentVouchers: first.agentVouchers } : null,
+      choice: first?.choice ?? null,
+      sources: config.minerSources.map((s) => ({ url: s.url, starterMaxFlop: s.starterMaxFlop, termsUrl: s.termsUrl, pickUrl: s.pickUrl })),
+      generatedAt: new Date(t).toISOString(),
+    });
+    body.addresses = { valid, invalid };
+    body.accounts = accounts.map((a) => ({
+      address: a.address,
+      freeFlop: a.freeFlop,
+      agentVouchers: a.agentVouchers,
+      choice: a.choice?.miner ? {
+        miner: a.choice.miner.name,
+        address: a.choice.miner.miner,
+        endpoint: a.choice.miner.endpoint,
+        model: a.choice.miner.model,
+        operator: a.choice.miner.operator,
+        maxFlop: a.choice.maxFlop,
+        command: a.choice.command,
+        warning: a.choice.warning,
+      } : { miner: null, reason: a.choice?.reason, message: a.choice?.message },
+    }));
+    return body;
   }
 
   const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2", ".json": "application/json", ".ico": "image/x-icon" };
@@ -240,6 +343,12 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
       if (url.pathname === "/api/miners") { const m = await minersRaw("miners"); return send(res, 200, { list: m, concentration: operatorConcentration(m) }); }
       if (url.pathname === "/api/reports") return send(res, 200, await reportsRaw("reports"));
       if (url.pathname === "/api/alerts") return send(res, 200, await alertsFeed(url.searchParams.get("address") ?? "", Number(url.searchParams.get("since"))));
+      if (url.pathname === "/api/starter-slots") {
+        return send(res, 200, await starterSlots(url.searchParams.get("address") ?? "", {
+          model: url.searchParams.get("model") || null,
+          own: url.searchParams.get("own") !== "0",
+        }));
+      }
       if (url.pathname === "/api/health") return send(res, 200, { ok: true, samples: history.length });
       if (url.pathname.startsWith("/api/")) return send(res, 404, { error: "not found" });
     } catch (e) {
@@ -262,6 +371,7 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
   return {
     server,
     overview,
+    starterSlots,
     probe,
     checkAlerts,
     alertsFeed,

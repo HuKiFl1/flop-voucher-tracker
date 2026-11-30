@@ -27,3 +27,53 @@ export interface Refill { state: "no_grant" | "cooldown" | "open" | "awaiting_se
 export interface AlertWallet { address: string; watched: boolean; preview?: boolean; agentVouchers: number; freeFlop: number; lastGrantAt: number | null; refill: Refill; explorerOk?: boolean }
 export interface AlertEvent { id: string; at: number; address: string; type: string; severity: "success" | "info" | "warning" | "danger"; title: string; message: string; delivered: { kind: string; ok: boolean }[] }
 export interface AlertsFeed { generatedAt: string; watching: string[]; pollMs: number; outputs: { kind: string; target: string | null }[]; wallets: AlertWallet[]; events: AlertEvent[] }
+
+export type SlotStatus = "advertised" | "open" | "exhausted" | "busy" | "unreachable" | "unsupported";
+export interface StarterSlot {
+  name: string;
+  miner: string;
+  endpoint: string;
+  model: string | null;
+  operator: string | null;
+  source: string | null;
+  ready: boolean;
+  waiting: number;
+  inProgress: number;
+  latencyMs: number | null;
+  minEscrowFlop: number | null;
+  offerMinEscrowFlop: number | null;
+  recommendedEscrowFlop: number | null;
+  starterMaxFlop: number;
+  walletMaxFlop: number;
+  status: SlotStatus;
+  remainingCapacity: number | null;
+  capacityPublished: boolean;
+  recommended: boolean;
+  note: string | null;
+  who: string | null;
+  availability: string | null;
+  termsUrl: string | null;
+}
+export interface StarterChoice {
+  miner: string | null;
+  address?: string;
+  endpoint?: string;
+  model?: string;
+  operator?: string;
+  maxFlop?: number;
+  command?: string;
+  warning?: string | null;
+  reason?: string;
+  message?: string;
+}
+export interface StarterSlotsFeed {
+  generatedAt: string;
+  readOnly: boolean;
+  notes: string[];
+  summary: { sources: number; operators: string[]; models: string[]; listed: number; advertised: number; ready: number; exhausted: number; remainingCapacity: number | null; capacityPublished: boolean };
+  slots: StarterSlot[];
+  eligibility: { ok: boolean; reason: string; message?: string } | null;
+  choice: StarterChoice | null;
+  accounts: { address: string; freeFlop: number; agentVouchers: number; choice: StarterChoice }[];
+}
+

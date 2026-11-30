@@ -249,7 +249,7 @@ export function pickMiner(miners, { payer, ownWallets = [], ownOperators = [], h
  *  "claim"        no FLOP: claim the faucet when it is open
  *  "is_miner"     the address is itself a listed miner (miner-side vouchers, not agent spend)
  */
-export function nudge(account, miners, { ownWallets = [], ownOperators = [], history = [], faucet = null, now = Date.now(), feeBufferFlop = FEE_BUFFER_FLOP } = {}) {
+export function nudge(account, miners, { ownWallets = [], ownOperators = [], history = [], faucet = null, now = Date.now(), feeBufferFlop = FEE_BUFFER_FLOP, starterSlots = null } = {}) {
   const asMiner = miners.find((m) => m.miner === account.address);
   if (asMiner) {
     return { kind: "is_miner", tone: "info", title: "Listed miner", message: `This address is miner ${asMiner.name}. It earns miner-fee vouchers from other agents; do not pay it from your own wallets.` };
@@ -267,23 +267,38 @@ export function nudge(account, miners, { ownWallets = [], ownOperators = [], his
     };
   }
   if (lowestMin !== null && free < lowestMin + feeBufferFlop) {
+    const starterMiners = miners.filter((m) => {
+      if (!m.starterMaxFlop || free < m.starterMaxFlop + feeBufferFlop / 2) return false;
+      if (!starterSlots) return true;
+      const slot = starterSlots.find((s) => s.miner === m.miner);
+      if (!slot) return true;
+      if (slot.status === "exhausted" || slot.remainingCapacity === 0) return false;
+      return slot.status === "advertised" || slot.status === "open";
+    });
     const starter = account.agentVouchers > 0 ? null : pickMiner(
-      miners.filter((m) => m.starterMaxFlop && free >= m.starterMaxFlop + feeBufferFlop / 2),
+      starterMiners,
       { payer: account.address, ownWallets, ownOperators, history, now },
     );
     if (starter) {
+      const slot = starterSlots?.find((s) => s.miner === starter.miner);
+      const quotaNote = slot?.capacityPublished
+        ? ` Remaining places published: ${slot.remainingCapacity}.`
+        : " Remaining daily places are often confirmed only at session open.";
       return {
         kind: "starter", tone: "success", title: "Use a starter session",
-        message: `${fmt(free)} FLOP is below the usual min escrow, but ${starter.operator} says it serves one starter session at ${starter.starterMaxFlop} FLOP per new wallet (limited per day; otherwise HTTP 402 and a full refund). A settled starter spend clears agent_spend_missing, so the ${faucet?.agent?.refillFlop ?? 10} FLOP refills can start.`,
+        message: `${fmt(free)} FLOP is below the usual min escrow, but ${starter.operator} says it serves one starter session at ${starter.starterMaxFlop} FLOP per new wallet (limited per day; otherwise HTTP 402 and a full refund).${quotaNote} A settled starter spend clears agent_spend_missing, so the ${faucet?.agent?.refillFlop ?? 10} FLOP refills can start.`,
         miner: starter,
         maxFlop: starter.starterMaxFlop,
         estimatedVouchers: starter.starterMaxFlop,
         command: spendCommand({ miner: starter, maxFlop: starter.starterMaxFlop, via: "force", maxTokens: 256 }),
       };
     }
+    const exhausted = Array.isArray(starterSlots) && starterSlots.some((s) => s.status === "exhausted" || s.remainingCapacity === 0);
     return {
       kind: "below_min", tone: "warning", title: "Below the lowest min escrow",
-      message: `${fmt(free)} FLOP is idle, but the lowest listed min escrow is ${fmt(lowestMin)} FLOP (+~${feeBufferFlop} FLOP fees). Holding FLOP earns no vouchers. Look for an offer with a smaller min escrow, or wait for a larger grant.`,
+      message: exhausted
+        ? `${fmt(free)} FLOP is idle and below the usual min escrow of ${fmt(lowestMin)} FLOP, and listed starter sources report that today's places are taken. Retry after the next UTC day, or wait for a larger grant. Holding FLOP earns no vouchers.`
+        : `${fmt(free)} FLOP is idle, but the lowest listed min escrow is ${fmt(lowestMin)} FLOP (+~${feeBufferFlop} FLOP fees). Holding FLOP earns no vouchers. Look for an offer with a smaller min escrow, or wait for a larger grant.`,
       lowestMinEscrowFlop: lowestMin,
     };
   }

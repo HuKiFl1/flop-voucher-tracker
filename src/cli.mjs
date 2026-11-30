@@ -1,23 +1,27 @@
 #!/usr/bin/env node
-// flop-voucher-tracker check  <ss58,...>  — vouchers, faucet state and a spend nudge as JSON.
-// flop-voucher-tracker alerts <ss58,...>  — one alert pass (cron-friendly): prints refill status,
-//   sends any new events to ALERT_OUTPUTS (default: console). State is kept in DATA_DIR, so
-//   the first run only records a baseline and later runs report what changed.
-// Read-only and keyless.
+// flop-voucher-tracker check  <ss58,...>         — vouchers, faucet state and a spend nudge as JSON.
+// flop-voucher-tracker alerts <ss58,...>         — one alert pass (cron-friendly).
+// flop-voucher-tracker starter-slots [ss58,...]  — which miners advertise starter sessions right now.
+// Read-only and keyless: never opens a session or spends FLOP.
 import { createApp, defaultConfig } from "../server/app.mjs";
 import { parseOutputs } from "./alerts.mjs";
 
 const [cmd, ...rest] = process.argv.slice(2);
 const usage = () => {
-  console.log("usage:\n  flop-voucher-tracker check <ss58>[,<ss58>...] [--others]\n  flop-voucher-tracker alerts <ss58>[,<ss58>...]\n\n  --others  treat the addresses as not yours (skip the self-pay check between them)\n  ALERT_OUTPUTS=console,webhook=https://...,ntfy=https://ntfy.sh/<topic>");
+  console.log("usage:\n  flop-voucher-tracker check <ss58>[,<ss58>...] [--others]\n  flop-voucher-tracker alerts <ss58>[,<ss58>...]\n  flop-voucher-tracker starter-slots [ss58][,<ss58>...] [--model <slug>] [--others]\n\n  --others  treat the addresses as not yours (skip the self-pay check between them)\n  ALERT_OUTPUTS=console,webhook=https://...,ntfy=https://ntfy.sh/<topic>");
 };
 if (!cmd || cmd === "-h" || cmd === "--help") { usage(); process.exit(cmd ? 0 : 2); }
 
-// Backwards compatible: `cli <addr>` means `cli check <addr>`.
-const sub = cmd === "alerts" || cmd === "check" ? cmd : "check";
-const args = sub === cmd ? rest : [cmd, ...rest];
-const addresses = args.filter((a) => !a.startsWith("--")).join(",");
-if (!addresses) { usage(); process.exit(2); }
+const KNOWN = new Set(["alerts", "check", "starter-slots", "slots"]);
+const sub = KNOWN.has(cmd) ? (cmd === "slots" ? "starter-slots" : cmd) : "check";
+const args = sub === cmd || cmd === "slots" ? rest : [cmd, ...rest];
+
+function flag(name) {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : null;
+}
+const addresses = args.filter((a) => !a.startsWith("--") && a !== flag("--model")).join(",");
+if ((sub === "check" || sub === "alerts") && !addresses) { usage(); process.exit(2); }
 
 const base = defaultConfig();
 if (sub === "alerts") {
@@ -27,6 +31,24 @@ if (sub === "alerts") {
   console.log(JSON.stringify({
     newEvents: fresh.map((e) => ({ type: e.type, address: e.address, title: e.title, delivered: e.delivery?.map((d) => ({ kind: d.kind, ok: d.ok })) })),
     wallets: feed.wallets.map((w) => ({ address: w.address, agentVouchers: w.agentVouchers, freeFlop: w.freeFlop, refill: { state: w.refill.state, label: w.refill.label, opensAt: w.refill.opensAt ? new Date(w.refill.opensAt).toISOString() : null, spend: w.refill.spend } })),
+  }, null, 2));
+} else if (sub === "starter-slots") {
+  const own = !args.includes("--others");
+  const model = flag("--model");
+  const app = createApp({ ...base, pollMs: 0 });
+  const body = await app.starterSlots(addresses, { model, own });
+  console.log(JSON.stringify({
+    summary: body.summary,
+    notes: body.notes,
+    slots: body.slots.map((s) => ({
+      name: s.name, miner: s.miner, endpoint: s.endpoint, model: s.model, operator: s.operator,
+      ready: s.ready, waiting: s.waiting, inProgress: s.inProgress,
+      minEscrowFlop: s.minEscrowFlop, offerMinEscrowFlop: s.offerMinEscrowFlop,
+      starterMaxFlop: s.starterMaxFlop, status: s.status,
+      remainingCapacity: s.remainingCapacity, capacityPublished: s.capacityPublished,
+      recommended: s.recommended, note: s.note,
+    })),
+    accounts: body.accounts,
   }, null, 2));
 } else {
   const own = !args.includes("--others");

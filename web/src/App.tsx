@@ -15,7 +15,7 @@ import { CopyButton } from "@arc/copy-button/copy-button";
 import { ThemeSwitch, type Theme } from "@arc/theme-switch/theme-switch";
 import { Skeleton } from "@arc/skeleton/skeleton";
 import { Tooltip } from "@arc/tooltip/tooltip";
-import type { Account, AlertsFeed, Miner, Overview, Report, Tone } from "./types";
+import type { Account, AlertsFeed, Miner, Overview, Report, StarterSlot, StarterSlotsFeed, Tone } from "./types";
 
 const STORAGE_KEY = "flop-voucher-tracker:addresses";
 const REFRESH_MS = 60_000;
@@ -135,6 +135,7 @@ export function App() {
               <TabsTrigger value="miners">Miners</TabsTrigger>
               <TabsTrigger value="stuck">Stuck claims {openReports.length ? `(${openReports.length})` : ""}</TabsTrigger>
               <TabsTrigger value="alerts">Alerts</TabsTrigger>
+              <TabsTrigger value="starters">Starter slots</TabsTrigger>
               <TabsTrigger value="rules">Fair-spend rules</TabsTrigger>
             </TabsList>
             <TabsContent value="wallets"><Wallets accounts={accounts} /></TabsContent>
@@ -142,6 +143,7 @@ export function App() {
             <TabsContent value="miners"><Miners data={data} /></TabsContent>
             <TabsContent value="stuck"><Stuck reports={data.reports.reports} ok={data.reports.ok} now={now} /></TabsContent>
             <TabsContent value="alerts"><Alerts query={query} now={now} /></TabsContent>
+            <TabsContent value="starters"><StarterSlots query={query} /></TabsContent>
             <TabsContent value="rules"><Rules data={data} /></TabsContent>
           </Tabs>
 
@@ -293,6 +295,69 @@ function Stuck({ reports, ok, now }: { reports: Report[]; ok: boolean; now: numb
     { key: "updatedAt", label: "Updated", sortable: true, render: (v) => ago(now, Date.parse(v as string)) },
   ];
   return <SortableDataTable rows={reports as unknown as (Report & Record<string, unknown>)[]} columns={columns as unknown as DataColumn<Report & Record<string, unknown>>[]} rowKey="number" caption="Faucet stuck-claim reports" itemName={{ one: "report", other: "reports" }} defaultSort={{ key: "updatedAt", direction: "desc" }} />;
+}
+
+const slotTone: Record<string, Tone> = { advertised: "success", open: "success", exhausted: "warning", busy: "warning", unreachable: "danger", unsupported: "neutral" };
+const slotLabel: Record<string, string> = { advertised: "Advertised", open: "Open", exhausted: "Day's places taken", busy: "Busy", unreachable: "Unreachable", unsupported: "Not advertised" };
+
+function StarterSlots({ query }: { query: string }) {
+  const [feed, setFeed] = useState<StarterSlotsFeed | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    const load = () => fetch(`./api/starter-slots?address=${encodeURIComponent(query)}`).then((r) => r.json()).then((j) => { if (live) { setFeed(j); setErr(null); } }).catch((e) => live && setErr(String(e)));
+    load();
+    const t = setInterval(load, 60_000);
+    return () => { live = false; clearInterval(t); };
+  }, [query]);
+  if (err) return <Alert tone="danger" title="Starter-slot feed unavailable">{err}</Alert>;
+  if (!feed) return <Skeleton lines={3} label="Loading starter slots" />;
+  const columns: DataColumn<StarterSlot>[] = [
+    { key: "name", label: "Miner", sortable: true, render: (_, r) => <Tooltip content={r.miner}><span className="mono">{r.name}{r.recommended ? " · pick" : ""}</span></Tooltip> },
+    { key: "operator", label: "Operator", sortable: true },
+    { key: "model", label: "Model", sortable: true },
+    { key: "starterMaxFlop", label: "Starter size", numeric: true, sortable: true, render: (v) => `${n(v as number, 1)} FLOP` },
+    { key: "minEscrowFlop", label: "Usual min escrow", numeric: true, sortable: true, render: (v) => `${n(v as number, 2)} FLOP` },
+    { key: "status", label: "Status", sortable: true, render: (v) => <Badge tone={slotTone[v as string] ?? "neutral"} dot>{slotLabel[v as string] ?? String(v)}</Badge> },
+    { key: "remainingCapacity", label: "Remaining", numeric: true, sortable: true, render: (v, r) => r.capacityPublished ? n(v as number, 0) : "Not published" },
+    { key: "inProgress", label: "In progress", numeric: true, sortable: true },
+  ];
+  const choice = feed.accounts[0]?.choice ?? feed.choice;
+  return (
+    <div className="stack">
+      <section className="metrics" aria-label="Starter slot summary">
+        <MetricCard label="Advertised now" value={feed.summary.advertised} context={`${feed.summary.listed} listed on ${feed.summary.sources} source${feed.summary.sources === 1 ? "" : "s"}`} />
+        <MetricCard label="Ready" value={feed.summary.ready} context={feed.summary.models.join(", ") || "no models listed"} />
+        <MetricCard label="Day's places taken" value={feed.summary.exhausted} context={feed.summary.capacityPublished ? `${n(feed.summary.remainingCapacity, 0)} remaining published` : "Remaining count not published"} />
+      </section>
+      <Alert tone="info" title="Read-only: no session is opened">
+        Starter sessions are an operator policy, usually a smaller escrow for a new wallet that holds less than the usual minimum, limited per day. This view only reads public lists and pick endpoints. Remaining daily capacity is often confirmed only at session open (HTTP 402 and a full refund if the day's places are taken).
+      </Alert>
+      {choice?.miner && (
+        <article className="panel nudge tone-success">
+          <header className="row between">
+            <span>Suggested starter miner{query ? ` for the first tracked wallet` : ""}</span>
+            <Badge tone="success" dot>{choice.miner} · {n(choice.maxFlop, 1)} FLOP</Badge>
+          </header>
+          <p>{choice.model} · {choice.operator}. {choice.warning ?? ""}</p>
+          {choice.command && (
+            <>
+              <CodeBlock code={choice.command} filename="starter session (fill in your own keystore; run only if you want to spend)" language="bash" />
+              <div className="row"><CopyButton value={choice.command} label="Copy command" /></div>
+            </>
+          )}
+        </article>
+      )}
+      {choice && !choice.miner && query && (
+        <Alert tone="warning" title="No starter miner chosen">{choice.message ?? choice.reason}</Alert>
+      )}
+      {feed.slots.length ? (
+        <SortableDataTable rows={feed.slots as unknown as (StarterSlot & Record<string, unknown>)[]} columns={columns as unknown as DataColumn<StarterSlot & Record<string, unknown>>[]} rowKey="miner" caption="Starter sessions advertised by listed operators" itemName={{ one: "miner", other: "miners" }} defaultSort={{ key: "inProgress", direction: "asc" }} />
+      ) : (
+        <EmptyState title="No starter sessions listed" description="No configured miner source currently advertises a starter size. Add one with FLOP_MINER_SOURCES and #starter=0.9 on that list URL." />
+      )}
+    </div>
+  );
 }
 
 const refillTone: Record<string, Tone> = { open: "success", cooldown: "info", awaiting_settlement: "warning", needs_spend: "warning", no_grant: "neutral" };
