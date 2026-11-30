@@ -1,0 +1,24 @@
+export type Tone = "neutral" | "success" | "info" | "warning" | "danger";
+export interface Miner { name: string; miner: string; endpoint: string; model: string; ready: boolean; gasPaused: boolean; waiting: number; inProgress: number; latencyMs: number | null; minEscrowFlop: number | null; recommendedEscrowFlop: number | null; operator: string; source: string | null; starterMaxFlop: number | null }
+export interface Nudge { kind: "spend" | "starter" | "below_min" | "no_miner" | "claim" | "is_miner"; tone: Tone; title: string; message: string; miner?: Miner; maxFlop?: number; estimatedVouchers?: number; command?: string; lowestMinEscrowFlop?: number }
+export interface Account { address: string; freeFlop: number; agentVouchers: number; minerFeeVouchers: number; minerBlockVouchers: number; agentSharePct: number; explorer: string; nudge: Nudge }
+export interface Report { number: number; title: string; url: string; state: string; createdAt: string; updatedAt: string; comments: number; network: string; ageHours: number | null }
+export interface Change { at: number; state: string; pendingGrants: number | null; usedPct: number | null; reasons: string[] }
+export interface Overview {
+  generatedAt: string;
+  demo: boolean;
+  firstEligibleBlock: number;
+  sources: { faucet: string; vouchers: string; miners: string[]; issues: string };
+  addresses: { valid: string[]; invalid: { address: string; reason: string }[] };
+  vouchers: { ok: boolean; error: string | null; head: number | null; summary: { agentVouchers: number; freeFlop: number; agentSharePct: number } | null; network: { agentTotal: number; minerFeeTotal: number } | null; accounts: Account[] };
+  faucet: {
+    state: "open" | "degraded" | "closed" | "unreachable"; reasons: string[];
+    agent: { firstGrantFlop: number; refillFlop: number; rolling24hCapFlop: number; cooldownSeconds: number; rolloverRequiresSpend: boolean; claimPath: string | null } | null;
+    dailyCap: { limitFlop: number; usedFlop: number; remainingFlop: number; usedPct: number } | null;
+    pendingGrants: number | null; balanceFlop: number | null; indexer: { indexedHead: number | null; chainHead: number | null; lagBlocks: number } | null;
+    version: string | null; rewardGuidance: string | null; uptime24hPct: number | null; changes: Change[]; samples: number;
+  };
+  miners: { list: Miner[]; concentration: { readyCount: number; singleOperator: boolean; operators: { operator: string; miners: number; sharePct: number }[] } };
+  reports: { ok: boolean; reports: Report[] };
+  idleFlop: number;
+}

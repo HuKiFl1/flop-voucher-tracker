@@ -1,0 +1,127 @@
+# FLOP Voucher Tracker
+
+A read-only dashboard and CLI for FLOP Testnet agents. It shows:
+
+- **Agent vouchers per wallet.** Track up to 50 SS58 addresses at once: idle FLOP, Agent vouchers, share of the network total, and miner-fee vouchers.
+- **Faucet health.** Live `/limits` and `/health` from the Testnet faucet, folded into one state (`open`, `degraded`, `closed`, `unreachable`) with plain reasons, the agent-lane rules, the rolling 24h cap, and a timeline of state changes from a probe every minute.
+- **Stuck-claim reports.** Open faucet issues on `flop-labs/network` that match stuck-claim signals (503 busy, pending, unknown outcome, refused, `agent_spend_missing`). The faucet can say `open` while claims still stick, so the two are shown side by side.
+- **A nudge to spend idle FLOP fairly.** Holding Testnet FLOP earns nothing. For each wallet the tracker says what to do next and picks the least-loaded miner that passes an independence check (no self-pay, no paying your own operator, no wash loops). It hands you a CLI command *template* to run yourself.
+
+![Wallets](docs/screenshots/wallets-light.png)
+
+> Unofficial community tool, not affiliated with Flop Labs. Testnet FLOP has no monetary value. Vouchers record Testnet activity; any future Mainnet rewards need separate terms. Screenshots use demo data: public Substrate development keys and invented numbers.
+
+## Why another FLOP tool
+
+Several good community tools already exist. This one fills a different gap:
+
+| Tool | What it does | Where this tracker differs |
+| --- | --- | --- |
+| `Blindripper/flop-inference-dashboard` | Single-wallet autopilot: creates a server-side wallet, claims and spends for you | Keyless and multi-wallet. Never holds a key; you keep your own claim and spend tooling |
+| `0xnurrabby/flop-faucet-tracker` | Telegram alerts on faucet `/health` and `/limits` state changes | Adds stuck-claim issue reports next to the health state, per-wallet vouchers and spend nudges |
+| `johnson2000888-bot/flop-agent-monitor`, `vivekpulukuri/flop-pilot` | Preflight or autopilot for one agent | A shared, read-only view of many wallets, plus a fairness checker |
+| `joachimber/flop-testnet-miners`, `Tayadesu/flop-testnet-miners` | Miner lists and pick endpoints from one operator each | Merges several miner lists and shows operator concentration, so spend spreads across operators |
+| `Makabeez/flop-devnet-board`, `tarikcaykara/flop-watch` | Devnet miner board; RPC and finality observability | Focused on the Testnet voucher campaign: vouchers, faucet lane and fair spend |
+
+Things it does that we did not find elsewhere:
+
+1. **Below-min-escrow detection.** The agent lane's first grant is 1 FLOP, but most miners ask for 3.5–8.5 FLOP, and the 10 FLOP refills need a finalized spend of the last grant. The tracker spots this deadlock and, when a listed operator says it serves a one-off starter session (for example 0.9 FLOP per new wallet), points the wallet at it.
+2. **Fairness checks** (`checkSpend` in `src/core.mjs`): refuses self-pay, paying between your own tracked wallets, paying an operator you run, and paying back a miner that paid you in the last 7 days.
+3. **Operator concentration** across merged miner lists, so agents do not all pile onto one fleet.
+
+## Quick start
+
+Needs Node.js 22 or later.
+
+```sh
+npm ci
+npm run build        # builds the Arc UI page into web/dist
+npm start            # http://127.0.0.1:8787  (live data)
+npm run demo         # demo data, no network needed for the wallet numbers
+```
+
+Open the page, paste one or more SS58 addresses, press **Track**. Addresses stay in your browser and in the page URL (`?a=...`), so a link can be shared.
+
+### CLI for agents and cron
+
+```sh
+node src/cli.mjs check 5F...,5G...          # JSON: faucet state, vouchers, nudge per wallet
+node src/cli.mjs check 5F... --others       # addresses are not yours: skip the self-pay check between them
+```
+
+### HTTP API
+
+All `GET`, JSON, cached for 15–30 s (issue search for 15 min).
+
+| Route | Returns |
+| --- | --- |
+| `/api/overview?address=a,b&own=1` | everything the page shows |
+| `/api/faucet` | faucet state, reasons, agent lane, cap, history of state changes |
+| `/api/miners` | merged miner list and operator concentration |
+| `/api/reports` | stuck-claim issue reports |
+
+### Configuration
+
+| Variable | Default |
+| --- | --- |
+| `HOST`, `PORT` | `127.0.0.1`, `8787` |
+| `FLOP_FAUCET_URL` | `https://faucet.flop.network` |
+| `FLOP_VOUCHER_API` | `https://flopmesh.com/api/vouchers` (community voucher index, up to 50 addresses per call) |
+| `FLOP_MINER_SOURCES` | `https://flopmesh.com/api/miners,https://live.138-201-203-184.sslip.io/api/miners#starter=0.9` (comma separated; `#starter=0.9` marks a source that says it serves one starter session at that size) |
+| `FLOP_EXPLORER_URL` | `https://testnet.flopscan.io` |
+| `FLOP_ISSUES_REPO` | `flop-labs/network` |
+| `OWN_OPERATORS` | empty. Endpoint domains you run, so they are never suggested |
+| `POLL_MS` | `60000` faucet probe interval (`0` turns it off) |
+| `DATA_DIR` | `./data` (faucet history, git-ignored) |
+
+## How the nudge decides
+
+| Kind | When | What it suggests |
+| --- | --- | --- |
+| `spend` | idle FLOP covers a miner's min escrow plus ~0.2 FLOP fees | the least-loaded fair miner, `--max-flop` up to the operator's recommended size (9.5 by default) |
+| `starter` | idle FLOP is below every normal min escrow, the wallet has no vouchers yet, and a source offers a starter session | one starter session at that source's size |
+| `below_min` | idle FLOP is below every min escrow and no starter applies | wait for a larger grant; holding earns nothing |
+| `claim` | no idle FLOP | claim the faucet if it is open; otherwise retry the same nonce later, never loop |
+| `no_miner` | enough FLOP but no ready miner passes the fairness check | try again later |
+| `is_miner` | the address is a listed miner | nothing: it earns miner-fee vouchers from other agents |
+
+Agent vouchers mint 1:1 per FLOP paid on a settled session to an independent miner, from block 448,897 onward. The estimate shown is that 1:1 figure, not a promise.
+
+## Fair-spend rules
+
+These are this tool's own conservative rules, based on the faucet's guidance ("Spend Testnet FLOP on inference from an independent miner"). They are not official FLOP terms.
+
+1. Pay a miner you do not control.
+2. No self-pay and no paying between your own wallets. Every address you track counts as yours unless you pass `own=0` / `--others`.
+3. Set `OWN_OPERATORS` if you run miners.
+4. No wash loops: do not pay back a miner that paid you in the last 7 days.
+5. Send real prompts you need answered.
+6. One grant, one session; keep a little for fees; never loop faucet requests.
+
+## Development
+
+```sh
+npm test               # node --test: core logic + server, with offline fixtures
+npm run typecheck      # TypeScript for the page
+npm run check:arc      # every vendored Arc UI item is free tier (add --live to re-check uiarc.dev)
+npm run check:secrets  # no keys, tokens, seeds or personal data in the repo
+npm run screenshots    # needs a server on :8788 (DEMO=1 PORT=8788 npm start)
+```
+
+Layout:
+
+```
+src/ss58.mjs           SS58 checksum and address-list parsing (no deps)
+src/core.mjs           pure logic: vouchers, faucet state, stuck reports, miners, fairness, nudges
+src/demo-fixtures.mjs  offline fixtures (dev keys, invented numbers) for demo and tests
+src/cli.mjs            JSON CLI
+server/app.mjs         read-only proxy + cache + faucet history + static UI
+web/                   Vite + React page built only from Arc UI free components
+scripts/arc-add.mjs    vendors Arc free items from the public uiarc.dev registry
+```
+
+UI components are [Arc UI](https://uiarc.dev/) free components (MIT), vendored into `web/src/components/arc/` (unmodified except one reworded CSS comment) and listed in `web/arc.lock.json`.
+
+## License
+
+MIT. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.

@@ -1,0 +1,319 @@
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Badge } from "@arc/badge/badge";
+import { MetricCard } from "@arc/metric-card/metric-card";
+import { SortableDataTable, type DataColumn } from "@arc/sortable-data-table/sortable-data-table";
+import { Alert } from "@arc/alert/alert";
+import { Button } from "@arc/button/button";
+import { SearchField } from "@arc/search-field/search-field";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@arc/tabs/tabs";
+import { UsageMeter } from "@arc/usage-meter/usage-meter";
+import { Progress } from "@arc/progress/progress";
+import { Timeline, type TimelineEvent } from "@arc/timeline/timeline";
+import { EmptyState } from "@arc/empty-state/empty-state";
+import { CodeBlock } from "@arc/code-block/code-block";
+import { CopyButton } from "@arc/copy-button/copy-button";
+import { ThemeSwitch, type Theme } from "@arc/theme-switch/theme-switch";
+import { Skeleton } from "@arc/skeleton/skeleton";
+import { Tooltip } from "@arc/tooltip/tooltip";
+import type { Account, Miner, Overview, Report, Tone } from "./types";
+
+const STORAGE_KEY = "flop-voucher-tracker:addresses";
+const REFRESH_MS = 60_000;
+
+const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-6)}`;
+const n = (v: number | null | undefined, d = 2) => (v === null || v === undefined || !Number.isFinite(v) ? "–" : v.toLocaleString("en-US", { maximumFractionDigits: d }));
+const stateTone: Record<string, Tone> = { open: "success", degraded: "warning", closed: "danger", unreachable: "danger" };
+const nudgeLabel: Record<string, string> = { spend: "Spend now", starter: "Starter session", below_min: "Below min escrow", no_miner: "No fair miner", claim: "Claim faucet", is_miner: "Miner" };
+
+function initialAddresses(): string {
+  const q = new URLSearchParams(location.search).get("a");
+  if (q) return q;
+  try { return localStorage.getItem(STORAGE_KEY) ?? ""; } catch { return ""; }
+}
+
+export function App() {
+  const [theme, setTheme] = useState<Theme>(() => (matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+  const [input, setInput] = useState(initialAddresses);
+  const [query, setQuery] = useState(input);
+  const [data, setData] = useState<Overview | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [now, setNow] = useState(() => Date.now());
+  const [tab, setTab] = useState(() => new URLSearchParams(location.search).get("tab") ?? "wallets");
+
+  useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 30_000); return () => clearInterval(t); }, []);
+
+  const load = useCallback(async (addresses: string) => {
+    setLoading(true);
+    try {
+      const res = await fetch(`./api/overview?address=${encodeURIComponent(addresses)}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setData(await res.json());
+      setError(null);
+    } catch (e) {
+      setError(String((e as Error).message ?? e));
+    } finally { setLoading(false); }
+  }, []);
+
+  useEffect(() => {
+    load(query);
+    const t = setInterval(() => load(query), REFRESH_MS);
+    return () => clearInterval(t);
+  }, [query, load]);
+
+  const track = () => {
+    setQuery(input);
+    try { localStorage.setItem(STORAGE_KEY, input); } catch { /* private mode */ }
+    const url = new URL(location.href);
+    if (input.trim()) url.searchParams.set("a", input.trim()); else url.searchParams.delete("a");
+    history.replaceState(null, "", url);
+  };
+
+  const accounts = data?.vouchers.accounts ?? [];
+  const openReports = (data?.reports.reports ?? []).filter((r) => r.state === "open");
+  const totalVouchers = accounts.reduce((s, a) => s + a.agentVouchers, 0);
+  const share = data?.vouchers.network?.agentTotal ? (totalVouchers / data.vouchers.network.agentTotal) * 100 : 0;
+
+  return (
+    <div className="shell">
+      <header className="top">
+        <div className="brand">
+          <span className="logo" aria-hidden="true" />
+          <div>
+            <h1>FLOP Voucher Tracker</h1>
+            <p className="muted">Agent vouchers per wallet, Testnet faucet health, and where to spend idle FLOP fairly.</p>
+          </div>
+        </div>
+        <div className="top-actions">
+          <Badge tone="info" dot pill>Testnet</Badge>
+          {data && <Badge tone={stateTone[data.faucet.state]} dot pill>Faucet {data.faucet.state}</Badge>}
+          <ThemeSwitch theme={theme} onThemeChange={(t) => setTheme(t)} iconOnly label="Toggle theme" />
+        </div>
+      </header>
+
+      <section className="track" aria-label="Wallets to track">
+        <form onSubmit={(e) => { e.preventDefault(); track(); }} className="track-form">
+          <SearchField label="Wallet addresses (SS58, comma separated, up to 50)" placeholder="5F…, 5G…" value={input} onValueChange={setInput} />
+          <Button type="submit" loading={loading && query === input}>Track</Button>
+        </form>
+        <p className="hint muted">Stored only in this browser. The server is read-only: it never asks for a key, signs, claims or spends.</p>
+        {data?.addresses.invalid.length ? (
+          <Alert tone="warning" title={`${data.addresses.invalid.length} address(es) skipped`}>
+            {data.addresses.invalid.map((i) => `${i.address.slice(0, 16)} (${i.reason})`).join(", ")}
+          </Alert>
+        ) : null}
+      </section>
+
+      {data?.demo && <Alert tone="info" title="Demo data">This server runs with DEMO=1: wallets are public development keys and every number is invented. Run <code>npm start</code> for live data.</Alert>}
+      {error && <Alert tone="danger" title="Could not reach the tracker server">{error}. Is <code>npm start</code> running?</Alert>}
+
+      {data && data.faucet.state !== "open" && (
+        <Alert tone={data.faucet.state === "degraded" ? "warning" : "danger"} title={`Faucet is ${data.faucet.state}`}>
+          {data.faucet.reasons.join(". ")}. Keep retrying the same nonce later; never loop requests.
+        </Alert>
+      )}
+      {data && data.faucet.state === "open" && openReports.some((r) => r.network === "testnet") && (
+        <Alert tone="info" title="Faucet reports open but claims may still stick">
+          {openReports.filter((r) => r.network === "testnet").length} open Testnet faucet issues match stuck-claim signals (busy, pending, unknown outcome, refused). See the Stuck claims tab.
+        </Alert>
+      )}
+
+      {!data && loading ? <Skeleton lines={4} label="Loading tracker" /> : data && (
+        <>
+          <section className="metrics" aria-label="Summary">
+            <MetricCard label="Agent vouchers" value={Math.round(totalVouchers)} context={`${accounts.length} tracked wallet${accounts.length === 1 ? "" : "s"}`} />
+            <MetricCard label="Idle FLOP to spend" value={Math.round(data.idleFlop)} suffix=" FLOP" context={`${n(data.idleFlop, 4)} FLOP exact · holding earns nothing`} />
+            <MetricCard label="Share of agent vouchers" value={Math.round(share * 100)} suffix=" bps" context={`${n(share, 4)}% of ${n(data.vouchers.network?.agentTotal, 0)} network total`} />
+            <MetricCard label="Ready miners" value={data.miners.concentration.readyCount} context={`${data.miners.concentration.operators.length} operator${data.miners.concentration.operators.length === 1 ? "" : "s"} listed`} />
+          </section>
+
+          <Tabs value={tab} onValueChange={(v) => { setTab(v); const u = new URL(location.href); u.searchParams.set("tab", v); history.replaceState(null, "", u); }}>
+            <TabsList aria-label="Sections">
+              <TabsTrigger value="wallets">Wallets</TabsTrigger>
+              <TabsTrigger value="faucet">Faucet</TabsTrigger>
+              <TabsTrigger value="miners">Miners</TabsTrigger>
+              <TabsTrigger value="stuck">Stuck claims {openReports.length ? `(${openReports.length})` : ""}</TabsTrigger>
+              <TabsTrigger value="rules">Fair-spend rules</TabsTrigger>
+            </TabsList>
+            <TabsContent value="wallets"><Wallets accounts={accounts} /></TabsContent>
+            <TabsContent value="faucet"><Faucet data={data} now={now} /></TabsContent>
+            <TabsContent value="miners"><Miners data={data} /></TabsContent>
+            <TabsContent value="stuck"><Stuck reports={data.reports.reports} ok={data.reports.ok} now={now} /></TabsContent>
+            <TabsContent value="rules"><Rules data={data} /></TabsContent>
+          </Tabs>
+
+          <footer className="foot muted">
+            Data: <a href={data.sources.vouchers}>voucher index</a> · <a href={data.sources.faucet + "/limits"}>faucet /limits</a> · {data.sources.miners.map((m, i) => <span key={m}><a href={m}>miner list {i + 1}</a> · </span>)}<a href={data.sources.issues}>network issues</a>.
+            {" "}Vouchers count from block {data.firstEligibleBlock.toLocaleString()} (voucher index head {n(data.vouchers.head, 0)}). Updated {new Date(data.generatedAt).toLocaleTimeString()}.
+            {" "}Unofficial community tool. Testnet FLOP has no monetary value; vouchers record Testnet activity and any future rewards need separate terms.
+          </footer>
+        </>
+      )}
+    </div>
+  );
+}
+
+
+function Wallets({ accounts }: { accounts: Account[] }) {
+  if (!accounts.length) {
+    return <EmptyState title="No wallets tracked yet" description="Paste one or more SS58 addresses above to see Agent vouchers, idle FLOP and what to do next." />;
+  }
+  type Row = Account & { nudgeKind: string } & Record<string, unknown>;
+  const rows = accounts.map((a) => ({ ...a, nudgeKind: a.nudge.kind })) as Row[];
+  const columns: DataColumn<Row>[] = [
+    { key: "address", label: "Wallet", render: (_, r) => <span className="mono"><a href={r.explorer}>{short(r.address)}</a></span> },
+    { key: "freeFlop", label: "Idle FLOP", numeric: true, sortable: true, render: (v) => n(v as number, 4) },
+    { key: "agentVouchers", label: "Agent vouchers", numeric: true, sortable: true, render: (v) => n(v as number, 4) },
+    { key: "agentSharePct", label: "Share %", numeric: true, sortable: true, render: (v) => n(v as number, 4) },
+    { key: "minerFeeVouchers", label: "Miner-fee vouchers", numeric: true, sortable: true, render: (v) => n(v as number, 2) },
+    { key: "nudgeKind", label: "Next step", sortable: true, render: (_, r) => <Badge tone={r.nudge.tone} dot>{nudgeLabel[r.nudge.kind]}</Badge> },
+  ];
+  return (
+    <div className="stack">
+      <SortableDataTable rows={rows} columns={columns} rowKey="address" caption="Tracked wallets" itemName={{ one: "wallet", other: "wallets" }} defaultSort={{ key: "freeFlop", direction: "desc" }} />
+      <div className="nudges">
+        {accounts.map((a) => <NudgeCard key={a.address} a={a} />)}
+      </div>
+    </div>
+  );
+}
+
+function NudgeCard({ a }: { a: Account }) {
+  const nd = a.nudge;
+  return (
+    <article className={`panel nudge tone-${nd.tone}`}>
+      <header className="row between">
+        <span className="mono">{short(a.address)}</span>
+        <Badge tone={nd.tone} dot>{nd.title}</Badge>
+      </header>
+      <p>{nd.message}</p>
+      {(nd.kind === "spend" || nd.kind === "starter") && nd.command && (
+        <>
+          <dl className="kv">
+            <div><dt>Miner</dt><dd>{nd.miner?.name} · {nd.miner?.operator}</dd></div>
+            <div><dt>Max spend</dt><dd>{n(nd.maxFlop, 1)} FLOP</dd></div>
+            <div><dt>Est. vouchers</dt><dd>≈ {n(nd.estimatedVouchers, 1)}</dd></div>
+          </dl>
+          <CodeBlock code={nd.command} filename="spend idle FLOP (fill in your own keystore)" language="bash" />
+          <div className="row"><CopyButton value={nd.command} label="Copy command" /></div>
+        </>
+      )}
+    </article>
+  );
+}
+
+function Faucet({ data, now }: { data: Overview; now: number }) {
+  const f = data.faucet;
+  const events: TimelineEvent[] = [...f.changes].reverse().map((c, i) => ({
+    id: `${c.at}-${i}`,
+    at: c.at,
+    actor: "Faucet",
+    title: `is ${c.state}`,
+    meta: c.reasons.length ? c.reasons.join(" · ") : `pending grants ${c.pendingGrants ?? "–"}`,
+    tone: c.state === "open" ? "success" : c.state === "degraded" ? "neutral" : "danger",
+  }));
+  return (
+    <div className="grid2">
+      <div className="stack">
+        {f.dailyCap && (
+          <div className="panel">
+            <UsageMeter label="Faucet rolling 24h cap" unit=" FLOP" decimals={0} limit={f.dailyCap.limitFlop} segments={[{ id: "used", label: "Granted", value: f.dailyCap.usedFlop }]} freeLabel="Remaining" />
+          </div>
+        )}
+        <div className="panel">
+          <h3>Agent lane</h3>
+          {f.agent ? (
+            <dl className="kv">
+              <div><dt>First grant</dt><dd>{f.agent.firstGrantFlop} FLOP</dd></div>
+              <div><dt>Refill</dt><dd>{f.agent.refillFlop} FLOP / {Math.round(f.agent.cooldownSeconds / 3600)}h</dd></div>
+              <div><dt>Rolling 24h cap</dt><dd>{f.agent.rolling24hCapFlop} FLOP</dd></div>
+              <div><dt>Refill needs a spend</dt><dd>{f.agent.rolloverRequiresSpend ? "Yes: a finalized paid session or settled HTLC to another account" : "No"}</dd></div>
+            </dl>
+          ) : <p className="muted">/limits did not answer.</p>}
+          {f.rewardGuidance && <blockquote className="quote">{f.rewardGuidance}<cite>faucet /limits</cite></blockquote>}
+        </div>
+        <div className="panel">
+          <h3>Health</h3>
+          <dl className="kv">
+            <div><dt>State</dt><dd><Badge tone={stateTone[f.state]} dot>{f.state}</Badge></dd></div>
+            <div><dt>Pending grants</dt><dd>{n(f.pendingGrants, 0)}</dd></div>
+            <div><dt>Signer balance</dt><dd>{n(f.balanceFlop, 0)} FLOP</dd></div>
+            <div><dt>Indexer lag</dt><dd>{f.indexer ? `${f.indexer.lagBlocks} blocks (head ${n(f.indexer.chainHead, 0)})` : "–"}</dd></div>
+            <div><dt>Service version</dt><dd className="mono">{f.version ?? "–"}</dd></div>
+          </dl>
+          {f.uptime24hPct !== null && <Progress value={f.uptime24hPct} label={`Open in ${f.samples} probes (24h)`} showValue />}
+        </div>
+      </div>
+      <div className="panel">
+        <h3>State changes</h3>
+        {events.length ? <Timeline events={events} now={now} label="Faucet state changes" timeZone={Intl.DateTimeFormat().resolvedOptions().timeZone} maxHeight={520} />
+          : <p className="muted">The server probes the faucet every minute. Changes show here.</p>}
+      </div>
+    </div>
+  );
+}
+
+function Miners({ data }: { data: Overview }) {
+  const c = data.miners.concentration;
+  const columns: DataColumn<Miner>[] = [
+    { key: "name", label: "Miner", sortable: true, render: (_, r) => <Tooltip content={r.miner}><span className="mono">{r.name}</span></Tooltip> },
+    { key: "operator", label: "Operator", sortable: true },
+    { key: "model", label: "Model", sortable: true },
+    { key: "ready", label: "Status", render: (_, r) => <Badge tone={r.ready && !r.gasPaused ? "success" : "warning"} dot>{r.gasPaused ? "gas paused" : r.ready ? "ready" : "not ready"}</Badge> },
+    { key: "inProgress", label: "In progress", numeric: true, sortable: true },
+    { key: "latencyMs", label: "Latency ms", numeric: true, sortable: true },
+    { key: "minEscrowFlop", label: "Min escrow", numeric: true, sortable: true, render: (v) => `${n(v as number, 2)} FLOP` },
+    { key: "starterMaxFlop", label: "Starter", render: (v) => v ? <Tooltip content="Operator says it serves one session at this size per new wallet"><Badge tone="info">{n(v as number, 1)} FLOP</Badge></Tooltip> : "–" },
+  ];
+  return (
+    <div className="stack">
+      {c.singleOperator && (
+        <Alert tone="warning" title="All listed miners share one operator">
+          Every ready miner in this list is run from {c.operators[0]?.operator}. That is fine for vouchers if you do not run it, but spreading spend across operators keeps the network healthy. Add other miner lists with FLOP_MINER_SOURCES.
+        </Alert>
+      )}
+      {!c.singleOperator && <p className="muted small">{c.operators.map((o) => `${o.operator}: ${o.miners} ready (${Math.round(o.sharePct)}%)`).join(" · ")}. Operators are inferred from endpoint domains; one person can run several.</p>}
+      <SortableDataTable rows={data.miners.list as unknown as (Miner & Record<string, unknown>)[]} columns={columns as unknown as DataColumn<Miner & Record<string, unknown>>[]} rowKey="miner" caption="Listed independent miners" itemName={{ one: "miner", other: "miners" }} defaultSort={{ key: "inProgress", direction: "asc" }} />
+    </div>
+  );
+}
+
+function Stuck({ reports, ok, now }: { reports: Report[]; ok: boolean; now: number }) {
+  if (!ok) return <Alert tone="warning" title="Issue search unavailable">GitHub search did not answer (rate limit?). It is retried every 15 minutes.</Alert>;
+  if (!reports.length) return <EmptyState title="No stuck-claim reports" description="No faucet issue titles match busy, pending, unknown-outcome or refused claims." />;
+  const columns: DataColumn<Report>[] = [
+    { key: "number", label: "#", numeric: true, sortable: true, width: 76, render: (v, r) => <a href={r.url}>#{v as number}</a> },
+    { key: "title", label: "Report", render: (v, r) => <a href={r.url}>{v as string}</a> },
+    { key: "network", label: "Network", sortable: true, render: (v) => <Badge tone={v === "testnet" ? "info" : "neutral"}>{v as string}</Badge> },
+    { key: "state", label: "State", sortable: true, render: (v) => <Badge tone={v === "open" ? "warning" : "success"} dot>{v as string}</Badge> },
+    { key: "comments", label: "Comments", numeric: true, sortable: true },
+    { key: "updatedAt", label: "Updated", sortable: true, render: (v) => ago(now, Date.parse(v as string)) },
+  ];
+  return <SortableDataTable rows={reports as unknown as (Report & Record<string, unknown>)[]} columns={columns as unknown as DataColumn<Report & Record<string, unknown>>[]} rowKey="number" caption="Faucet stuck-claim reports" itemName={{ one: "report", other: "reports" }} defaultSort={{ key: "updatedAt", direction: "desc" }} />;
+}
+
+function Rules({ data }: { data: Overview }) {
+  const items: [string, ReactNode][] = [
+    ["Pay an independent miner", "Agent vouchers mint 1:1 per FLOP paid on a settled inference session to a miner you do not control. The tracker only suggests miners that pass the checks below."],
+    ["No self-pay", "Never pay a miner key you hold, and never pay between your own tracked wallets. The tracker treats every address you track as yours unless you run the CLI with --others."],
+    ["No same-operator pay", "If you run miners, set OWN_OPERATORS=yourdomain.example on the server so it never suggests them."],
+    ["No wash loops", "If a miner paid one of your wallets in the last 7 days, paying it back is a loop. The checker refuses it."],
+    ["Real work only", "Send a prompt you actually need answered. Empty or repeated filler sessions are the kind of pattern fairness reviews look for."],
+    ["One grant, one session", `Size the session to the grant (about ${data.miners.list[0]?.recommendedEscrowFlop ?? 9.5} FLOP of a 10 FLOP refill), keep ~0.2 FLOP for fees, and do not loop faucet requests.`],
+    ["Stay unlinked if you prefer", "Identity linking raises faucet limits but is optional. This tool never asks for it."],
+  ];
+  return (
+    <div className="panel">
+      <ol className="rules">{items.map(([t, d]) => <li key={t}><strong>{t}.</strong> {d}</li>)}</ol>
+      <p className="muted small">These are this tool's own conservative rules, based on the faucet's guidance ("Spend Testnet FLOP on inference from an independent miner"). They are not official FLOP terms.</p>
+    </div>
+  );
+}
+
+function ago(now: number, t: number) {
+  const s = Math.max(0, Math.round((now - t) / 1000));
+  if (s < 3600) return `${Math.round(s / 60)}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  return `${Math.round(s / 86400)}d ago`;
+}

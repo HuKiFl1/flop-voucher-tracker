@@ -1,0 +1,139 @@
+{
+  "source": "https://uiarc.dev/r/{name}.json",
+  "license": "MIT (Arc UI free tier)",
+  "items": {
+    "alert": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/alert/alert.tsx",
+        "web/src/components/arc/alert/alert.module.css"
+      ]
+    },
+    "animated-counter": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/animated-counter/animated-counter.tsx",
+        "web/src/components/arc/animated-counter/animated-counter.module.css"
+      ]
+    },
+    "arc-foundation": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/foundation.css"
+      ]
+    },
+    "arc-motion-tokens": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/motion-tokens.ts",
+        "web/src/components/arc/lib/motion-tokens.ts"
+      ]
+    },
+    "badge": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/badge/badge.tsx",
+        "web/src/components/arc/badge/badge.module.css"
+      ]
+    },
+    "button": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/button/button.tsx",
+        "web/src/components/arc/button/button.module.css"
+      ]
+    },
+    "code-block": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/code-block/code-block.tsx",
+        "web/src/components/arc/code-block/code-block.module.css"
+      ]
+    },
+    "copy-button": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/copy-button/copy-button.tsx",
+        "web/src/components/arc/copy-button/copy-button.module.css",
+        "web/src/components/arc/lib/use-copy-feedback.ts"
+      ]
+    },
+    "empty-state": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/empty-state/empty-state.tsx",
+        "web/src/components/arc/empty-state/empty-state.module.css"
+      ]
+    },
+    "metric-card": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/metric-card/metric-card.tsx",
+        "web/src/components/arc/metric-card/metric-card.module.css"
+      ]
+    },
+    "progress": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/progress/progress.tsx",
+        "web/src/components/arc/progress/progress.module.css"
+      ]
+    },
+    "search-field": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/search-field/search-field.tsx",
+        "web/src/components/arc/search-field/search-field.module.css"
+      ]
+    },
+    "skeleton": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/skeleton/skeleton.tsx",
+        "web/src/components/arc/skeleton/skeleton.module.css"
+      ]
+    },
+    "sortable-data-table": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/sortable-data-table/sortable-data-table.tsx",
+        "web/src/components/arc/sortable-data-table/sortable-data-table.module.css"
+      ]
+    },
+    "tabs": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/tabs/tabs.tsx",
+        "web/src/components/arc/tabs/tabs.module.css"
+      ]
+    },
+    "theme-switch": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/theme-switch/theme-switch.tsx",
+        "web/src/components/arc/theme-switch/theme-switch.module.css"
+      ]
+    },
+    "timeline": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/timeline/timeline.tsx",
+        "web/src/components/arc/timeline/timeline.module.css"
+      ]
+    },
+    "tooltip": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/tooltip/tooltip.tsx",
+        "web/src/components/arc/tooltip/tooltip.module.css"
+      ]
+    },
+    "usage-meter": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/usage-meter/usage-meter.tsx",
+        "web/src/components/arc/usage-meter/usage-meter.module.css"
+      ]
+    }
+  }
+}

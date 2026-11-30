@@ -1,0 +1,109 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createApp, defaultConfig } from "../server/app.mjs";
+import { DEV, demoFetch } from "../src/demo-fixtures.mjs";
+
+function setup(state = {}, { now = () => Date.parse("2026-11-30T22:00:00Z") } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "fvt-"));
+  mkdirSync(join(dir, "web"), { recursive: true });
+  writeFileSync(join(dir, "web/index.html"), "<!doctype html><title>t</title>");
+  const calls = [];
+  const f = demoFetch(state);
+  const fetchImpl = (url, opts) => { calls.push(String(url)); return f(url, opts); };
+  const cfg = { ...defaultConfig({}), port: 0, pollMs: 0, dataDir: join(dir, "data"), webDir: join(dir, "web") };
+  return { app: createApp(cfg, { fetchImpl, now }), calls };
+}
+
+async function withServer(app, fn) {
+  const addr = await app.start();
+  try { return await fn(`http://127.0.0.1:${addr.port}`); } finally { await app.stop(); }
+}
+
+test("overview: vouchers, nudges, faucet, miners and reports in one call", async () => {
+  const { app } = setup();
+  const o = await app.overview(`${DEV.alice},${DEV.bob},${DEV.charlie},${DEV.dave},bogus`);
+  assert.deepEqual(o.addresses.invalid.map((i) => i.address), ["bogus"]);
+  const kinds = Object.fromEntries(o.vouchers.accounts.map((a) => [a.address, a.nudge.kind]));
+  assert.deepEqual(kinds, { [DEV.alice]: "spend", [DEV.bob]: "starter", [DEV.charlie]: "claim", [DEV.dave]: "is_miner" });
+  assert.equal(o.faucet.state, "open");
+  assert.equal(o.miners.list.length, 4, "both miner sources merged");
+  assert.equal(o.miners.concentration.singleOperator, false);
+  assert.equal(o.reports.ok, true);
+  assert.ok(o.reports.reports.some((r) => r.number === 2203));
+  assert.equal(o.idleFlop, 9.81);
+  assert.match(o.vouchers.accounts[0].explorer, /\/account\/5Grw/);
+});
+
+test("overview: tracked wallets count as own, so a tracked miner is never suggested", async () => {
+  const { app } = setup();
+  const o = await app.overview(`${DEV.alice},${DEV.eve}`);
+  const alice = o.vouchers.accounts.find((a) => a.address === DEV.alice);
+  assert.notEqual(alice.nudge.miner.miner, DEV.eve);
+  const others = await app.overview(`${DEV.alice},${DEV.eve}`, { own: false });
+  assert.equal(others.vouchers.accounts.find((a) => a.address === DEV.alice).nudge.miner.miner, DEV.eve);
+});
+
+test("overview: a failing miner source does not break the others", async () => {
+  const { app } = setup({ minersBDown: true });
+  const o = await app.overview(DEV.bob);
+  assert.equal(o.miners.list.length, 3);
+  assert.equal(o.vouchers.accounts[0].nudge.kind, "below_min");
+  const ok = await setup().app.overview(DEV.bob);
+  assert.equal(ok.vouchers.accounts[0].nudge.kind, "starter");
+});
+
+test("overview: no addresses skips the voucher call", async () => {
+  const { app, calls } = setup();
+  const o = await app.overview("");
+  assert.equal(o.vouchers.accounts.length, 0);
+  assert.ok(!calls.some((c) => c.includes("/api/vouchers")));
+});
+
+test("faucet failure modes surface as degraded/unreachable, not errors", async () => {
+  const a = setup({ healthDown: false, health: { ready: false } }).app;
+  assert.equal((await a.overview("")).faucet.state, "degraded");
+  const b = setup({ limitsDown: true, healthDown: true }).app;
+  assert.equal((await b.overview("")).faucet.state, "unreachable");
+  const c = setup({ githubDown: true }).app;
+  assert.equal((await c.overview("")).reports.ok, false);
+});
+
+test("probe records history and computes uptime", async () => {
+  const { app } = setup();
+  await app.probe();
+  await app.probe();
+  assert.equal(app.history.length, 2);
+  const o = await app.overview("");
+  assert.equal(o.faucet.uptime24hPct, 100);
+  assert.equal(o.faucet.changes.length, 1);
+});
+
+test("caches upstream calls", async () => {
+  const { app, calls } = setup();
+  await app.overview(DEV.alice);
+  await app.overview(DEV.alice);
+  assert.equal(calls.filter((c) => c.includes("/api/vouchers")).length, 1);
+  assert.equal(calls.filter((c) => c.endsWith("/limits")).length, 1);
+  assert.equal(calls.filter((c) => c.includes("api.github.com")).length, 1);
+});
+
+test("http: api routes, read-only methods, static files and traversal", async () => {
+  const { app } = setup();
+  await withServer(app, async (base) => {
+    const o = await (await fetch(`${base}/api/overview?address=${DEV.alice}`)).json();
+    assert.equal(o.vouchers.accounts[0].nudge.kind, "spend");
+    assert.equal((await fetch(`${base}/api/faucet`)).status, 200);
+    assert.equal((await fetch(`${base}/api/miners`)).status, 200);
+    assert.equal((await fetch(`${base}/api/reports`)).status, 200);
+    assert.equal((await fetch(`${base}/api/nope`)).status, 404);
+    assert.equal((await fetch(`${base}/api/overview`, { method: "POST" })).status, 405);
+    const html = await fetch(`${base}/`);
+    assert.equal(html.status, 200);
+    assert.match(await html.text(), /<title>t<\/title>/);
+    assert.equal((await fetch(`${base}/..%2f..%2fetc%2fpasswd.txt`)).status, 404);
+    assert.equal((await fetch(`${base}/api/overview`)).headers.get("cache-control"), "no-store");
+  });
+});

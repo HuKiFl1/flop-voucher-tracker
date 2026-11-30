@@ -1,0 +1,95 @@
+// Offline fixtures shaped like the live replies (captured shapes, invented numbers).
+// Wallets and miners use the public Substrate development keys (Alice, Bob, ...), so no real
+// account appears here. Used by `npm run demo` and by the tests.
+export const DEV = {
+  alice: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+  bob: "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+  charlie: "5FLSigC9HGRKVhB9FiEo4Y3koPsNmBmLJbpXg2mp1hXcS59Y",
+  dave: "5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy",
+  eve: "5HGjWAeFDfFCWPsjFQdVV2Msvz2XtMktvgocEZcCj68kUMaw",
+  ferdie: "5CiPPseXPECbkjWCa6MnjNokrgYjMqmKndv2rSnekmSK2DjL",
+  /** Not a dev key: the SS58 form of a public key of 32 bytes of 0x07, made up for tests. */
+  seven: "5CDvHBym6RLoxTdX9MS1acpaDbNxaFagqM5LpBiFGjWT6o1n",
+};
+
+export const demoBalances = {
+  [DEV.alice]: { freeFlop: 9.81, agentVouchers: 38.0, minerFeeVouchers: 0, minerBlockVouchers: 0 },
+  [DEV.bob]: { freeFlop: 1, agentVouchers: 0, minerFeeVouchers: 0, minerBlockVouchers: 0 },
+  [DEV.charlie]: { freeFlop: 0, agentVouchers: 9.5, minerFeeVouchers: 0, minerBlockVouchers: 0 },
+  [DEV.dave]: { freeFlop: 7.69, agentVouchers: 0, minerFeeVouchers: 89.24, minerBlockVouchers: 0 },
+};
+
+const miner = (name, addr, endpoint, model, extra = {}) => ({
+  name, miner: addr, endpoint, model, modelHash: "0x00", ready: true, gasPaused: false, waiting: 0, in_progress: 1,
+  latencyMs: 330, minEscrowFlop: "8.5", recommendedEscrowFlop: "9.5", maxTurns: 1024, maxDurationSeconds: 1200, ...extra,
+});
+
+export const demoMiners = {
+  network: "flop-testnet", readyCount: 3, head: 483_100,
+  data: [
+    miner("m27", DEV.dave, "https://m27.mesh.example", "qwen/qwen3-14b", { in_progress: 2 }),
+    miner("m40", DEV.eve, "https://m40.mesh.example", "qwen/qwen3-14b", { in_progress: 0, latencyMs: 319 }),
+    miner("m04", DEV.ferdie, "https://m04.mesh.example", "qwen/qwen3-8b", { in_progress: 1, latencyMs: 280 }),
+  ],
+};
+
+export const demoMiners2 = {
+  network: "testnet", operator: "OtherOp", readyCount: 1,
+  data: [{ miner: DEV.seven, endpoint: "https://m9.10-0-0-9.sslip.io", model: "qwen/qwen3-1.7b", ready: true, minEscrowFlop: "3.5", waiting: 0, inProgress: 0 }],
+};
+
+export const demoLimits = (over = {}) => ({
+  network: "testnet",
+  faucet: {
+    status: "open", funded: true, balanceFlop: "66500779", minBalanceFlop: "5000",
+    dailyCap: { limitFlop: "11000000", usedFlop: "307265", remainingFlop: "10692735", window: "rolling_24h", nextFreeAt: null },
+    pendingGrants: 16,
+    agent: {
+      grantFlop: 1, claimPath: "/v1/testnet/agent-claims", refillFlop: 10, rolling24HourCapFlop: 10, cooldownSeconds: 86400, rolloverRequiresSpend: true,
+      rewardGuidance: "Spend Testnet FLOP on inference from an independent miner. During the voucher campaign, your account earns Agent vouchers when the payment settles. Holding Testnet FLOP earns no vouchers or Mainnet rewards.",
+    },
+    ...over,
+  },
+});
+
+export const demoHealth = (over = {}) => ({
+  status: "ok", live: true, ready: true, image: { version: "0.1.559" },
+  dependencies: { signer: { ok: true }, indexer: { ok: true, details: { indexedHead: 483_100, chainHead: 483_100, lagBlocks: 0 } } },
+  ...over,
+});
+
+export const demoIssues = {
+  total_count: 4,
+  items: [
+    { number: 2203, title: "Testnet faucet: repeated 503 faucet_busy rejections while /health is ok and the grant queue is nearly empty", html_url: "https://github.com/flop-labs/network/issues/2203", state: "open", created_at: "2026-11-30T19:00:00Z", updated_at: "2026-11-30T21:30:00Z", comments: 3 },
+    { number: 1945, title: "Testnet faucet rejects `flop-faucet-agent/v1` claims: \"Sign the D10 versioned claim\"", html_url: "https://github.com/flop-labs/network/issues/1945", state: "open", created_at: "2026-11-28T05:42:34Z", updated_at: "2026-11-29T10:00:00Z", comments: 5 },
+    { number: 1062, title: "gateway: devnet faucet always returns FAUCET_OUTCOME_UNKNOWN even when the grant lands", html_url: "https://github.com/flop-labs/network/issues/1062", state: "closed", created_at: "2026-11-24T18:13:13Z", updated_at: "2026-11-26T09:00:00Z", comments: 2 },
+    { number: 1397, title: "docs: faucet llms.txt points Devnet agents at the Testnet faucet", html_url: "https://github.com/flop-labs/network/issues/1397", state: "open", created_at: "2026-11-25T16:36:58Z", updated_at: "2026-11-25T18:00:00Z", comments: 1 },
+  ],
+};
+
+function vouchersReply(addresses) {
+  const accounts = addresses.map((address) => ({ address, ...(demoBalances[address] ?? { freeFlop: 0, agentVouchers: 0, minerFeeVouchers: 0, minerBlockVouchers: 0 }) }));
+  const sum = (k) => accounts.reduce((s, a) => s + a[k], 0);
+  return {
+    ok: true, head: 483_100,
+    summary: { freeFlop: sum("freeFlop"), agentVouchers: sum("agentVouchers"), agentSharePct: 0, minerFeeVouchers: sum("minerFeeVouchers"), minerFeeSharePct: 0, minerBlockVouchers: 0 },
+    network: { agentTotal: 60357.27, minerFeeTotal: 51303.68 },
+    accounts, suggestedFlop: null, suggestedCommand: null,
+  };
+}
+
+const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, text: async () => JSON.stringify(body) });
+
+/** A fetch() stand-in. `state` lets tests flip the faucet into failure modes. */
+export function demoFetch(state = {}) {
+  return async (url) => {
+    const u = new URL(url);
+    if (u.pathname.endsWith("/limits")) return state.limitsDown ? reply(503, { error: "busy" }) : reply(200, demoLimits(state.limits));
+    if (u.pathname.endsWith("/health")) return state.healthDown ? reply(503, {}) : reply(200, demoHealth(state.health));
+    if (u.pathname.endsWith("/api/vouchers")) return reply(200, vouchersReply((u.searchParams.get("address") ?? "").split(",").filter(Boolean)));
+    if (u.pathname.endsWith("/api/miners")) return u.hostname.includes("sslip") ? (state.minersBDown ? reply(502, {}) : reply(200, demoMiners2)) : reply(200, demoMiners);
+    if (u.hostname === "api.github.com") return state.githubDown ? reply(403, { message: "rate limited" }) : reply(200, demoIssues);
+    return reply(404, { error: "not found" });
+  };
+}
