@@ -1,0 +1,362 @@
+// Stdio MCP server for the tracker, built on the official MCP TypeScript SDK.
+// Read-only and keyless: the tools only read public voucher, faucet and explorer
+// data. They never sign, claim, spend or handle a key.
+//
+// Optional tools `starter_slots` and `leaderboard` are registered only when the
+// matching module is present (feat/starter-slots and feat/leaderboard). This
+// branch does not ship those modules, so it stands alone.
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+import { createApp, defaultConfig } from "../server/app.mjs";
+import { parseAddressList } from "./ss58.mjs";
+
+const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+export const SERVER_NAME = "flop-voucher-tracker";
+export const SERVER_VERSION = pkg.version;
+
+const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
+
+const json = (v) => JSON.stringify(v, null, 2);
+const ok = (v) => ({ content: [{ type: "text", text: json(v) }] });
+const fail = (message, extra = {}) => ({ content: [{ type: "text", text: json({ error: message, ...extra }) }], isError: true });
+
+/** Validates a single SS58 address. Does not touch the network. */
+export function requireAddress(address) {
+  const { valid, invalid } = parseAddressList(address ?? "", { max: 1 });
+  if (valid.length === 1 && invalid.length === 0) return { ok: true, address: valid[0] };
+  if (!String(address ?? "").trim()) return { ok: false, error: "address is required (one SS58 wallet)" };
+  if (invalid.length) return { ok: false, error: `not a valid SS58 address (${invalid[0].reason})`, address: invalid[0].address };
+  return { ok: false, error: "give exactly one SS58 address" };
+}
+
+/**
+ * Parses a `since` bound. Accepts unix milliseconds (number or digits) or an ISO-8601 string.
+ * Missing / empty → NaN (no bound). Invalid → { ok: false }.
+ */
+export function parseSince(since) {
+  if (since === undefined || since === null || since === "") return { ok: true, sinceMs: NaN };
+  if (typeof since === "number" && Number.isFinite(since)) return { ok: true, sinceMs: since };
+  const s = String(since).trim();
+  if (!s) return { ok: true, sinceMs: NaN };
+  if (/^\d+$/.test(s)) return { ok: true, sinceMs: Number(s) };
+  const t = Date.parse(s);
+  if (Number.isFinite(t)) return { ok: true, sinceMs: t };
+  return { ok: false, error: "since must be unix milliseconds or an ISO-8601 time" };
+}
+
+export const CORE_TOOL_NAMES = ["get_vouchers", "refill_status", "recent_alerts"];
+
+/**
+ * Optional sibling modules, loaded only if present. Expected (any one export is enough):
+ *   src/starter-slots.mjs  — listStarterSlots | starterSlots | findStarterSlots
+ *   src/leaderboard.mjs    — leaderboard | getLeaderboard | buildLeaderboard
+ * Each is called as `fn({ app, args, config })` and should return a JSON-serializable value.
+ */
+/** High-level module exports that can be called as `fn({ app, args, config })`. */
+const STARTER_FNS = ["listStarterSlots", "starterSlots", "findStarterSlots"];
+const LEADERBOARD_FNS = ["leaderboard", "getLeaderboard", "buildLeaderboard"];
+/** Any of these means the sibling module is on disk, even if no high-level entry exists yet. */
+const STARTER_MARKERS = [...STARTER_FNS, "buildStarterSlots", "chooseStarterMiner", "presentSlots"];
+const LEADERBOARD_MARKERS = [...LEADERBOARD_FNS, "rankRows", "collectPublicWallets", "normalizeNetworkLeaderboard"];
+
+export const OPTIONAL_MODULES = {
+  starter_slots: {
+    files: ["starter-slots.mjs", "starter-slots/index.mjs"],
+    exports: STARTER_FNS,
+    markers: STARTER_MARKERS,
+    tool: {
+      name: "starter_slots",
+      title: "Starter session slots",
+      description: "Which independent miners still have a starter session open, and for how much FLOP. Read-only. Available when the starter-slots module is present.",
+      inputSchema: {
+        address: z.string().optional().describe("Optional SS58 payer, used to filter slots this wallet can cover"),
+        model: z.string().optional().describe("Optional model slug to filter miners"),
+      },
+    },
+  },
+  leaderboard: {
+    files: ["leaderboard.mjs", "leaderboard/index.mjs"],
+    exports: LEADERBOARD_FNS,
+    markers: LEADERBOARD_MARKERS,
+    tool: {
+      name: "leaderboard",
+      title: "Voucher leaderboard",
+      description: "Public ranking of wallets by Agent vouchers and settled sessions. Read-only. Available when the leaderboard module is present.",
+      inputSchema: {
+        address: z.string().optional().describe("Optional comma-separated SS58 addresses to include (opt-in)"),
+        limit: z.number().int().min(1).max(100).optional().describe("Maximum rows to return"),
+      },
+    },
+  },
+};
+
+function isMissingModule(e) {
+  const c = e?.code;
+  return c === "ERR_MODULE_NOT_FOUND" || c === "ERR_LOAD_URL" || c === "MODULE_NOT_FOUND";
+}
+
+/** Feature-detect optional modules. Missing files are skipped; this branch has none. */
+export async function detectOptionalModules({ baseUrl = new URL("./", import.meta.url), load } = {}) {
+  const importMod = load ?? ((id) => import(id));
+  const out = {};
+  for (const [key, spec] of Object.entries(OPTIONAL_MODULES)) {
+    for (const file of spec.files) {
+      const id = new URL(file, baseUrl).href;
+      let mod;
+      try { mod = await importMod(id); } catch (e) {
+        if (isMissingModule(e)) continue;
+        // A present but broken module should not take the whole server down.
+        out[key] = { available: false, id, error: String(e?.message ?? e) };
+        break;
+      }
+      const fn = spec.exports.map((name) => mod?.[name]).find((f) => typeof f === "function")
+        ?? (typeof mod?.default === "function" ? mod.default : null);
+      if (fn) { out[key] = { available: true, via: "module", id, fn, module: mod }; break; }
+      const present = (spec.markers ?? spec.exports).some((name) => typeof mod?.[name] === "function");
+      out[key] = {
+        available: false,
+        present,
+        id,
+        error: present
+          ? `module present; the MCP tool waits for app.${key === "starter_slots" ? "starterSlots" : "leaderboard"}() (from the matching branch) or one of: ${spec.exports.join(", ")}`
+          : `no expected export (${spec.exports.join(", ")})`,
+      };
+    }
+  }
+  return out;
+}
+
+export async function getVouchers(app, address) {
+  const o = await app.overview(address, { own: false });
+  const acct = o.vouchers.accounts.find((a) => a.address === address) ?? o.vouchers.accounts[0] ?? null;
+  return {
+    address,
+    ok: o.vouchers.ok === true,
+    error: o.vouchers.error ?? null,
+    head: o.vouchers.head ?? null,
+    account: acct ? {
+      address: acct.address,
+      freeFlop: acct.freeFlop,
+      agentVouchers: acct.agentVouchers,
+      minerFeeVouchers: acct.minerFeeVouchers,
+      minerBlockVouchers: acct.minerBlockVouchers,
+      agentSharePct: acct.agentSharePct,
+    } : null,
+    network: o.vouchers.network ?? null,
+    generatedAt: o.generatedAt,
+  };
+}
+
+export async function getRefillStatus(app, address) {
+  const feed = await app.alertsFeed(address, NaN);
+  const w = feed.wallets[0] ?? null;
+  return {
+    address,
+    generatedAt: feed.generatedAt,
+    preview: w?.preview === true,
+    agentVouchers: w?.agentVouchers ?? null,
+    freeFlop: w?.freeFlop ?? null,
+    lastGrantAt: w?.lastGrantAt ?? null,
+    lastGrantTx: w?.lastGrantTx ?? null,
+    refill: w?.refill ?? null,
+  };
+}
+
+export async function getRecentAlerts(app, address, sinceMs) {
+  const feed = await app.alertsFeed(address, sinceMs);
+  return {
+    address,
+    since: Number.isFinite(sinceMs) ? sinceMs : null,
+    generatedAt: feed.generatedAt,
+    events: feed.events,
+  };
+}
+
+function registerCore(server, app) {
+  server.registerTool("get_vouchers", {
+    title: "Get vouchers",
+    description: "Look up FLOP Testnet Agent vouchers, idle FLOP and miner-fee vouchers for one SS58 address, as reported by the public voucher index. Read-only; never signs or spends.",
+    inputSchema: { address: z.string().describe("SS58 wallet address") },
+    annotations: READ_ONLY,
+  }, async ({ address }) => {
+    const a = requireAddress(address);
+    if (!a.ok) return fail(a.error, { address: a.address });
+    try { return ok(await getVouchers(app, a.address)); } catch (e) { return fail(String(e?.message ?? e)); }
+  });
+
+  server.registerTool("refill_status", {
+    title: "Refill status",
+    description: "Faucet refill state for one SS58 address: cooldown, open, awaiting settlement, or needs a settled spend first. Read from public explorer transactions and the voucher index. Read-only; never claims.",
+    inputSchema: { address: z.string().describe("SS58 wallet address") },
+    annotations: READ_ONLY,
+  }, async ({ address }) => {
+    const a = requireAddress(address);
+    if (!a.ok) return fail(a.error, { address: a.address });
+    try { return ok(await getRefillStatus(app, a.address)); } catch (e) { return fail(String(e?.message ?? e)); }
+  });
+
+  server.registerTool("recent_alerts", {
+    title: "Recent alerts",
+    description: "Recent wallet alerts recorded by this tracker (refill open, new Agent vouchers, session timed out, grant received). Reads stored alert state (DATA_DIR), same as GET /api/alerts. Events appear after the tracker has been watching the wallet. Read-only.",
+    inputSchema: {
+      address: z.string().describe("SS58 wallet address"),
+      since: z.union([z.number(), z.string()]).optional().describe("Only events after this time: unix milliseconds or an ISO-8601 string"),
+    },
+    annotations: READ_ONLY,
+  }, async ({ address, since }) => {
+    const a = requireAddress(address);
+    if (!a.ok) return fail(a.error, { address: a.address });
+    const s = parseSince(since);
+    if (!s.ok) return fail(s.error);
+    try { return ok(await getRecentAlerts(app, a.address, s.sinceMs)); } catch (e) { return fail(String(e?.message ?? e)); }
+  });
+}
+
+function clipLeaderboard(board, limit) {
+  if (!limit || !Array.isArray(board?.rows) || board.rows.length <= limit) return board;
+  return { ...board, rows: board.rows.slice(0, limit) };
+}
+
+/**
+ * After feat/starter-slots or feat/leaderboard is merged (or this branch is
+ * rebased onto one of them), createApp exposes starterSlots() / leaderboard().
+ * Those methods are the preferred call targets for the optional tools.
+ */
+export function bindAppOptional(app) {
+  const out = {};
+  if (typeof app?.starterSlots === "function") {
+    out.starter_slots = {
+      available: true,
+      via: "app",
+      fn: ({ args = {} }) => app.starterSlots(args.address ?? "", { model: args.model ?? null, own: args.own !== false }),
+    };
+  }
+  if (typeof app?.leaderboard === "function") {
+    out.leaderboard = {
+      available: true,
+      via: "app",
+      fn: async ({ args = {} }) => clipLeaderboard(await app.leaderboard(args.address ?? args.addresses ?? ""), args.limit),
+    };
+  }
+  return out;
+}
+
+function registerOptional(server, app, config, modules) {
+  const names = [];
+  for (const [key, spec] of Object.entries(OPTIONAL_MODULES)) {
+    const found = modules[key];
+    if (!found?.available || typeof found.fn !== "function") continue;
+    const t = spec.tool;
+    server.registerTool(t.name, {
+      title: t.title,
+      description: t.description,
+      inputSchema: t.inputSchema,
+      annotations: READ_ONLY,
+    }, async (args = {}) => {
+      try { return ok(await found.fn({ app, args, config })); } catch (e) { return fail(String(e?.message ?? e)); }
+    });
+    names.push(t.name);
+  }
+  return names;
+}
+
+/**
+ * Builds an MCP server bound to a tracker app. Pass `optional` to skip detection
+ * (tests), or omit it to feature-detect sibling modules.
+ */
+export async function createTrackerMcpServer({ app, config, fetchImpl, now, optional, load, baseUrl } = {}) {
+  const cfg = config ?? defaultConfig();
+  const resolved = app ?? createApp(cfg, { fetchImpl, now });
+  const detected = optional ?? await detectOptionalModules({ baseUrl, load });
+  // App methods from the other branches win over module stubs when both exist.
+  const modules = { ...detected, ...bindAppOptional(resolved) };
+  const server = new McpServer(
+    { name: SERVER_NAME, version: SERVER_VERSION },
+    { instructions: "Read-only FLOP Testnet voucher tracker. Tools never sign, claim or spend. Give one SS58 address per call." },
+  );
+  registerCore(server, resolved);
+  const optionalNames = registerOptional(server, resolved, cfg, modules);
+  return { server, app: resolved, config: cfg, modules, tools: [...CORE_TOOL_NAMES, ...optionalNames] };
+}
+
+/** Demo or live runtime used by the stdio entry. Never starts the HTTP listener. */
+export async function createRuntime({ env = process.env, fetchImpl, now } = {}) {
+  const cfg = defaultConfig(env);
+  cfg.pollMs = 0;
+  cfg.alertPollMs = 0;
+  let resolvedFetch = fetchImpl;
+  let resolvedNow = now;
+  if (env.DEMO === "1" && !fetchImpl) {
+    const fx = await import("./demo-fixtures.mjs");
+    const state = { balances: structuredClone(fx.demoBalances), txs: fx.demoTxs(Date.now()), sink: [] };
+    resolvedFetch = fx.demoFetch(state);
+    cfg.dataDir = `${cfg.dataDir}/demo-mcp`;
+    cfg.demo = true;
+  }
+  const app = createApp(cfg, { fetchImpl: resolvedFetch ?? globalThis.fetch, now: resolvedNow ?? (() => Date.now()) });
+  return { app, config: cfg };
+}
+
+export function helpText({ tools = CORE_TOOL_NAMES, version = SERVER_VERSION } = {}) {
+  return [
+    `${SERVER_NAME} ${version} — stdio MCP server (read-only, keyless).`,
+    "",
+    "Tools:",
+    "  get_vouchers     address            Agent vouchers and idle FLOP for one wallet",
+    "  refill_status    address            Faucet refill state (cooldown / open / needs spend)",
+    "  recent_alerts    address, since?    Alerts this tracker has recorded for the wallet",
+    "  starter_slots    address?           Only if src/starter-slots.mjs is present",
+    "  leaderboard      limit?             Only if src/leaderboard.mjs is present",
+    "",
+    `This process currently lists: ${tools.join(", ")}.`,
+    "",
+    "Stdio is used when stdin is a pipe (Claude Desktop, Cursor, and other MCP clients).",
+    "From a terminal this prints help and exits, unless you pass --serve.",
+    "",
+    "Examples:",
+    "  npx -y -p github:HuKiFl1/flop-voucher-tracker flop-voucher-tracker-mcp",
+    "  node bin/flop-voucher-tracker-mcp.mjs",
+    "  DEMO=1 node bin/flop-voucher-tracker-mcp.mjs --serve",
+    "",
+  ].join("\n");
+}
+
+export function shouldServeStdio({ argv = process.argv, stdinIsTTY = process.stdin.isTTY } = {}) {
+  if (argv.includes("-h") || argv.includes("--help")) return "help";
+  if (argv.includes("--serve")) return "serve";
+  if (stdinIsTTY) return "help";
+  return "serve";
+}
+
+/** Entry used by the bin and by `flop-voucher-tracker mcp`. */
+export async function startMcp({
+  argv = process.argv,
+  stdin = process.stdin,
+  stdout = process.stdout,
+  stderr = process.stderr,
+  stdinIsTTY = stdin.isTTY,
+  env = process.env,
+  fetchImpl,
+  now,
+  optional,
+} = {}) {
+  const runtime = await createRuntime({ env, fetchImpl, now });
+  const built = await createTrackerMcpServer({ ...runtime, optional });
+  const mode = shouldServeStdio({ argv, stdinIsTTY });
+  if (mode === "help") {
+    stdout.write(helpText({ tools: built.tools, version: SERVER_VERSION }) + "\n");
+    return { mode, ...built };
+  }
+  const transport = new StdioServerTransport(stdin, stdout);
+  await built.server.connect(transport);
+  return { mode, transport, ...built };
+}
+
+// Allow `node src/mcp.mjs` as well as the bin.
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  await startMcp();
+}

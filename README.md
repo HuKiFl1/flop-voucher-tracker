@@ -7,6 +7,7 @@ A read-only dashboard and CLI for FLOP Testnet agents. It shows:
 - **Stuck-claim reports.** Open faucet issues on `flop-labs/network` that match stuck-claim signals (503 busy, pending, unknown outcome, refused, `agent_spend_missing`). The faucet can say `open` while claims still stick, so the two are shown side by side.
 - **A nudge to spend idle FLOP fairly.** Holding Testnet FLOP earns nothing. For each wallet the tracker says what to do next and picks the least-loaded miner that passes an independence check (no self-pay, no paying your own operator, no wash loops). It hands you a CLI command *template* to run yourself.
 - **Wallet alerts.** Tells you when a wallet's faucet refill opens (24h after its last grant, once that grant was spent on a settled session), when a session settles and new Agent vouchers appear, and when a session times out instead. Sends to the console, a webhook, or an ntfy-style topic, and serves a feed at `/api/alerts`. Still keyless.
+- **MCP server.** A stdio MCP server so an agent can call `get_vouchers`, `refill_status` and `recent_alerts` for one address. Read-only and keyless, same rules as the rest of the tracker.
 
 ![Wallets](docs/screenshots/wallets-light.png)
 
@@ -49,6 +50,7 @@ Open the page, paste one or more SS58 addresses, press **Track**. Addresses stay
 node src/cli.mjs check 5F...,5G...          # JSON: faucet state, vouchers, nudge per wallet
 node src/cli.mjs check 5F... --others       # addresses are not yours: skip the self-pay check between them
 node src/cli.mjs alerts 5F...,5G...         # one alert pass (for cron): prints new events and refill status
+node src/cli.mjs mcp                        # stdio MCP server (prints help on a terminal)
 ```
 
 ### HTTP API
@@ -62,6 +64,64 @@ All `GET`, JSON, cached for 15–30 s (issue search for 15 min).
 | `/api/miners` | merged miner list and operator concentration |
 | `/api/reports` | stuck-claim issue reports |
 | `/api/alerts?address=a,b&since=<ms>` | refill status per wallet and recent alert events (newest first). Hook and topic URLs are masked |
+
+### MCP server
+
+A stdio MCP server, built with the official TypeScript SDK, exposes the same read-only lookups to any MCP client. Tools:
+
+| Tool | Arguments | Returns |
+| --- | --- | --- |
+| `get_vouchers` | `address` | Agent vouchers, idle FLOP and miner-fee vouchers for one SS58 address |
+| `refill_status` | `address` | Faucet refill state: `cooldown`, `open`, `awaiting_settlement`, `needs_spend`, or `no_grant` |
+| `recent_alerts` | `address`, `since?` | Alerts this tracker has already recorded for that wallet (unix ms or ISO time). Same source as `GET /api/alerts` |
+
+Two further tools are registered only when this checkout can actually call them, so this branch stays self-contained. They appear when `createApp` exposes `starterSlots()` or `leaderboard()` (after `feat/starter-slots` or `feat/leaderboard` is merged or rebased in), or when the sibling module itself exports a high-level function (`listStarterSlots`, `leaderboard`, and similar).
+
+| Tool | Module | When it appears |
+| --- | --- | --- |
+| `starter_slots` | `src/starter-slots.mjs` | `app.starterSlots()` is present, or the module exports `listStarterSlots` / `starterSlots` / `findStarterSlots` |
+| `leaderboard` | `src/leaderboard.mjs` | `app.leaderboard()` is present, or the module exports `leaderboard` / `getLeaderboard` / `buildLeaderboard` |
+
+The MCP server never starts the HTTP listener, never signs, claims or spends, and never asks for a key. On a terminal, `flop-voucher-tracker-mcp` prints help and exits; pass `--serve` to force stdio. MCP clients that pipe stdin get the server automatically.
+
+```sh
+npx -y -p github:HuKiFl1/flop-voucher-tracker flop-voucher-tracker-mcp
+# or, from a checkout:
+node bin/flop-voucher-tracker-mcp.mjs
+```
+
+#### Claude Desktop
+
+Add this to the `mcpServers` object in Claude Desktop's config (`Claude → Settings → Developer → Edit Config`):
+
+```json
+{
+  "mcpServers": {
+    "flop-voucher-tracker": {
+      "command": "npx",
+      "args": ["-y", "-p", "github:HuKiFl1/flop-voucher-tracker", "flop-voucher-tracker-mcp"]
+    }
+  }
+}
+```
+
+From a local checkout, use `"command": "node"` and `"args": ["./bin/flop-voucher-tracker-mcp.mjs"]` instead, with the checkout as the command's working directory.
+
+#### Cursor
+
+In Cursor, open **Settings → MCP** and add the same server. A project-level `.cursor/mcp.json` looks like this:
+
+```json
+{
+  "mcpServers": {
+    "flop-voucher-tracker": {
+      "command": "npx",
+      "args": ["-y", "-p", "github:HuKiFl1/flop-voucher-tracker", "flop-voucher-tracker-mcp"]
+    }
+  }
+}
+```
+
 
 ### Configuration
 
@@ -138,7 +198,7 @@ These are this tool's own conservative rules, based on the faucet's guidance ("S
 ## Development
 
 ```sh
-npm test               # node --test: core logic, alerts and server, with offline fixtures
+npm test               # node --test: core logic, alerts, server and MCP, with offline fixtures
 npm run typecheck      # TypeScript for the page
 npm run check:arc      # every vendored Arc UI item is free tier (add --live to re-check uiarc.dev)
 npm run check:secrets  # no keys, tokens, seeds or personal data in the repo
@@ -152,7 +212,9 @@ src/ss58.mjs           SS58 checksum and address-list parsing (no deps)
 src/core.mjs           pure logic: vouchers, faucet state, stuck reports, miners, fairness, nudges
 src/demo-fixtures.mjs  offline fixtures (dev keys, invented numbers) for demo and tests
 src/alerts.mjs         pure alert logic: wallet activity, refill status, event diffs, outputs
-src/cli.mjs            JSON CLI (check, alerts)
+src/cli.mjs            JSON CLI (check, alerts, mcp)
+src/mcp.mjs            stdio MCP server (official SDK): vouchers, refill, alerts
+bin/flop-voucher-tracker-mcp.mjs  MCP stdio entry
 server/app.mjs         read-only proxy + cache + faucet history + static UI
 web/                   Vite + React page built only from Arc UI free components
 scripts/arc-add.mjs    vendors Arc free items from the public uiarc.dev registry

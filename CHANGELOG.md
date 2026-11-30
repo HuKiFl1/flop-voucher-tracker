@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- Stdio MCP server (official `@modelcontextprotocol/sdk`) with read-only tools: `get_vouchers`, `refill_status` and `recent_alerts`.
+- Optional `starter_slots` and `leaderboard` tools are registered only when `src/starter-slots.mjs` or `src/leaderboard.mjs` is present, so this release stands alone.
+- Bin: `flop-voucher-tracker-mcp` (also `flop-voucher-tracker mcp`). On a terminal it prints help and exits; MCP clients that pipe stdin get the server. Pass `--serve` to force stdio.
+- Still keyless: the tools never sign, claim or spend.
+
+
 ## 0.2.0
 
 - Wallet alerts: refill open (24h after the last grant, once it was spent on a settled session), refill blocked (cooldown over but no settled spend), grant received, session timed out (refunded), and new Agent vouchers.
