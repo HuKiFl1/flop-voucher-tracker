@@ -15,7 +15,7 @@ import { CopyButton } from "@arc/copy-button/copy-button";
 import { ThemeSwitch, type Theme } from "@arc/theme-switch/theme-switch";
 import { Skeleton } from "@arc/skeleton/skeleton";
 import { Tooltip } from "@arc/tooltip/tooltip";
-import type { Account, AlertsFeed, Miner, Overview, Report, Tone } from "./types";
+import type { Account, AlertsFeed, LeaderboardFeed, LeaderboardRow, Miner, Overview, Report, Tone } from "./types";
 
 const STORAGE_KEY = "flop-voucher-tracker:addresses";
 const REFRESH_MS = 60_000;
@@ -135,6 +135,7 @@ export function App() {
               <TabsTrigger value="miners">Miners</TabsTrigger>
               <TabsTrigger value="stuck">Stuck claims {openReports.length ? `(${openReports.length})` : ""}</TabsTrigger>
               <TabsTrigger value="alerts">Alerts</TabsTrigger>
+              <TabsTrigger value="leaderboard">Leaderboard</TabsTrigger>
               <TabsTrigger value="rules">Fair-spend rules</TabsTrigger>
             </TabsList>
             <TabsContent value="wallets"><Wallets accounts={accounts} /></TabsContent>
@@ -142,11 +143,12 @@ export function App() {
             <TabsContent value="miners"><Miners data={data} /></TabsContent>
             <TabsContent value="stuck"><Stuck reports={data.reports.reports} ok={data.reports.ok} now={now} /></TabsContent>
             <TabsContent value="alerts"><Alerts query={query} now={now} /></TabsContent>
+            <TabsContent value="leaderboard"><Leaderboard query={query} now={now} /></TabsContent>
             <TabsContent value="rules"><Rules data={data} /></TabsContent>
           </Tabs>
 
           <footer className="foot muted">
-            Data: <a href={data.sources.vouchers}>voucher index</a> · <a href={data.sources.faucet + "/limits"}>faucet /limits</a> · {data.sources.miners.map((m, i) => <span key={m}><a href={m}>miner list {i + 1}</a> · </span>)}<a href={data.sources.issues}>network issues</a>.
+            Data: <a href={data.sources.vouchers}>voucher index</a> · <a href={data.sources.faucet + "/limits"}>faucet /limits</a> · {data.sources.miners.map((m, i) => <span key={m}><a href={m}>miner list {i + 1}</a> · </span>)}<a href={data.sources.issues}>network issues</a> · <a href="./api/leaderboard">leaderboard</a>.
             {" "}Vouchers count from block {data.firstEligibleBlock.toLocaleString()} (voucher index head {n(data.vouchers.head, 0)}). Updated {new Date(data.generatedAt).toLocaleTimeString()}.
             {" "}Unofficial community tool. Testnet FLOP has no monetary value; vouchers record Testnet activity and any future rewards need separate terms.
           </footer>
@@ -359,6 +361,63 @@ function Alerts({ query, now }: { query: string; now: number }) {
           <CodeBlock code={setup} filename="watch wallets and send alerts" language="bash" />
         </div>
       </div>
+    </div>
+  );
+}
+
+const movementTone: Record<string, Tone> = { up: "success", down: "danger", steady: "neutral", new: "info" };
+const movementLabel: Record<string, string> = { up: "Up", down: "Down", steady: "Steady", new: "New" };
+const sourceLabel: Record<string, string> = { opt_in: "Opt-in", public_session: "Public session", public_tx: "Public open" };
+
+function signed(v: number, digits = 2) {
+  if (!Number.isFinite(v) || v === 0) return n(v, digits);
+  return `${v > 0 ? "+" : ""}${n(v, digits)}`;
+}
+
+function Leaderboard({ query, now }: { query: string; now: number }) {
+  const [board, setBoard] = useState<LeaderboardFeed | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [filter, setFilter] = useState("");
+  useEffect(() => {
+    let live = true;
+    const load = () => fetch(`./api/leaderboard?address=${encodeURIComponent(query)}`).then((r) => r.json()).then((j) => { if (live) { setBoard(j); setErr(null); } }).catch((e) => live && setErr(String(e)));
+    load();
+    const t = setInterval(load, 60_000);
+    return () => { live = false; clearInterval(t); };
+  }, [query]);
+  if (err) return <Alert tone="danger" title="Leaderboard unavailable">{err}</Alert>;
+  if (!board) return <Skeleton lines={4} label="Loading leaderboard" />;
+  const q = filter.trim().toLowerCase();
+  const rows = (q ? board.rows.filter((r) => r.address.toLowerCase().includes(q)) : board.rows) as (LeaderboardRow & Record<string, unknown>)[];
+  const columns: DataColumn<LeaderboardRow & Record<string, unknown>>[] = [
+    { key: "rank", label: "Rank", numeric: true, sortable: true, width: 76, render: (v, r) => <span className="mono">{v as number}{r.rankDelta ? <span className={r.rankDelta > 0 ? "delta up" : "delta down"}> {r.rankDelta > 0 ? "↑" : "↓"}{Math.abs(r.rankDelta)}</span> : null}</span> },
+    { key: "address", label: "Wallet", sortable: true, render: (_, r) => <span className="mono"><a href={r.explorer}>{short(r.address)}</a></span> },
+    { key: "agentVouchers", label: "Agent vouchers", numeric: true, sortable: true, render: (v, r) => <span>{n(v as number, 4)}{r.agentVouchersDelta ? <span className={r.agentVouchersDelta > 0 ? "delta up" : "delta down"}> {signed(r.agentVouchersDelta, 2)}</span> : null}</span> },
+    { key: "settledSessions", label: "Settled (observed)", numeric: true, sortable: true, render: (v, r) => <span>{n(v as number, 0)}{r.settledSessionsDelta ? <span className="delta up"> +{r.settledSessionsDelta}</span> : null}</span> },
+    { key: "openSessions", label: "Open now", numeric: true, sortable: true, render: (v) => n(v as number, 0) },
+    { key: "movement", label: "Movement", sortable: true, render: (v) => <Badge tone={movementTone[v as string] ?? "neutral"} dot>{movementLabel[v as string] ?? String(v)}</Badge> },
+    { key: "lastActivityAt", label: "Last seen", sortable: true, render: (v) => v ? ago(now, v as number) : "–" },
+    { key: "sources", label: "How listed", render: (v) => <span className="row tight">{(v as string[]).map((s) => <Badge key={s} tone={s === "opt_in" ? "info" : "neutral"}>{sourceLabel[s] ?? s}</Badge>)}</span> },
+  ];
+  const net = board.network;
+  const windowLabel = board.movementWindow.from ? `since ${new Date(board.movementWindow.from).toLocaleString()}` : "first snapshot";
+  return (
+    <div className="stack">
+      <section className="metrics" aria-label="Network voucher totals">
+        <MetricCard label="Network Agent vouchers" value={Math.round(net.agentVouchers ?? 0)} context={net.ok ? `${n(net.agentVouchers, 1)} exact · as of ${net.asOf ? new Date(net.asOf).toLocaleString() : "now"}` : "network totals unavailable"} />
+        <MetricCard label="Credited agent wallets" value={net.agentWallets ?? 0} context="On-chain total from the public voucher index. This board lists a subset." />
+        <MetricCard label="Wallets listed here" value={board.coverage.listed} context={`${board.coverage.optIn} opt-in · ${board.coverage.public} public on-chain${board.coverage.capped ? ` · capped at ${board.coverage.maxWallets}` : ""}`} />
+        <MetricCard label="Movement window" value={board.movementWindow.from ? Math.max(1, Math.round((now - Date.parse(board.movementWindow.from)) / 36e5)) : 0} suffix="h" context={windowLabel} />
+      </section>
+      <Alert tone="info" title="Opt-in or already public">
+        Wallets appear if you paste them above (opt-in) or if they are already visible on the Testnet explorer as a current session owner or as the agent that opened a channel in the recent public transaction window. There is no public agent-holder list: the voucher API looks up named addresses (50 per call) and the community network index publishes miner-fee top 15, not agents. Settled sessions are events this tracker has observed (Agent vouchers going up between snapshots), not a lifetime total. No wallet is highlighted.
+      </Alert>
+      {board.warnings.length ? <Alert tone="warning" title="Some upstream pages were skipped">{board.warnings.join(" · ")}</Alert> : null}
+      <SearchField label="Filter listed wallets" placeholder="SS58 substring" value={filter} onValueChange={setFilter} />
+      {rows.length
+        ? <SortableDataTable rows={rows} columns={columns} rowKey="address" caption="Agent voucher leaderboard" itemName={{ one: "wallet", other: "wallets" }} defaultSort={{ key: "rank", direction: "asc" }} />
+        : <EmptyState title="No wallets on the board yet" description="Paste SS58 addresses above to opt them in, or wait for the explorer session and transaction pages to answer." />}
+      <p className="muted small">Sources: <a href={board.sources.vouchers}>voucher lookup</a> · <a href={board.sources.networkLeaderboard}>network totals</a> · <a href={board.sources.sessions}>explorer sessions</a> · <a href={board.sources.transactions}>recent transactions</a>. Cached {Math.round(board.limits.cacheMs / 1000)}s; explorer pages cap at {board.limits.sessionPages} × {board.limits.sessionLimit} sessions and {board.limits.txPages} × {board.limits.txLimit} transactions. Feed: <code>/api/leaderboard?address=</code></p>
     </div>
   );
 }

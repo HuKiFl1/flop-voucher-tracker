@@ -1,26 +1,43 @@
 #!/usr/bin/env node
-// flop-voucher-tracker check  <ss58,...>  — vouchers, faucet state and a spend nudge as JSON.
-// flop-voucher-tracker alerts <ss58,...>  — one alert pass (cron-friendly): prints refill status,
+// flop-voucher-tracker check       <ss58,...>  — vouchers, faucet state and a spend nudge as JSON.
+// flop-voucher-tracker alerts      <ss58,...>  — one alert pass (cron-friendly): prints refill status,
 //   sends any new events to ALERT_OUTPUTS (default: console). State is kept in DATA_DIR, so
 //   the first run only records a baseline and later runs report what changed.
+// flop-voucher-tracker leaderboard [ss58,...]  — public Agent-voucher leaderboard (opt-in addresses
+//   plus wallets already visible on the explorer). Addresses are optional.
 // Read-only and keyless.
 import { createApp, defaultConfig } from "../server/app.mjs";
 import { parseOutputs } from "./alerts.mjs";
 
 const [cmd, ...rest] = process.argv.slice(2);
 const usage = () => {
-  console.log("usage:\n  flop-voucher-tracker check <ss58>[,<ss58>...] [--others]\n  flop-voucher-tracker alerts <ss58>[,<ss58>...]\n\n  --others  treat the addresses as not yours (skip the self-pay check between them)\n  ALERT_OUTPUTS=console,webhook=https://...,ntfy=https://ntfy.sh/<topic>");
+  console.log("usage:\n  flop-voucher-tracker check <ss58>[,<ss58>...] [--others]\n  flop-voucher-tracker alerts <ss58>[,<ss58>...]\n  flop-voucher-tracker leaderboard [ss58][,<ss58>...]\n\n  --others  treat the addresses as not yours (skip the self-pay check between them)\n  ALERT_OUTPUTS=console,webhook=https://...,ntfy=https://ntfy.sh/<topic>\n  LEADERBOARD_ADDRESSES  optional extra opt-in list for the leaderboard");
 };
 if (!cmd || cmd === "-h" || cmd === "--help") { usage(); process.exit(cmd ? 0 : 2); }
 
 // Backwards compatible: `cli <addr>` means `cli check <addr>`.
-const sub = cmd === "alerts" || cmd === "check" ? cmd : "check";
+const sub = cmd === "alerts" || cmd === "check" || cmd === "leaderboard" ? cmd : "check";
 const args = sub === cmd ? rest : [cmd, ...rest];
 const addresses = args.filter((a) => !a.startsWith("--")).join(",");
-if (!addresses) { usage(); process.exit(2); }
+if (sub !== "leaderboard" && !addresses) { usage(); process.exit(2); }
 
 const base = defaultConfig();
-if (sub === "alerts") {
+if (sub === "leaderboard") {
+  const app = createApp({ ...base, pollMs: 0 });
+  const board = await app.leaderboard(addresses);
+  console.log(JSON.stringify({
+    network: board.network,
+    coverage: board.coverage,
+    movementWindow: board.movementWindow,
+    warnings: board.warnings,
+    rows: board.rows.map((r) => ({
+      rank: r.rank, rankDelta: r.rankDelta, address: r.address, agentVouchers: r.agentVouchers,
+      agentVouchersDelta: r.agentVouchersDelta, settledSessions: r.settledSessions,
+      settledSessionsDelta: r.settledSessionsDelta, openSessions: r.openSessions,
+      movement: r.movement, sources: r.sources, lastActivityAt: r.lastActivityAt,
+    })),
+  }, null, 2));
+} else if (sub === "alerts") {
   const app = createApp({ ...base, pollMs: 0, alertAddresses: addresses, alertOutputs: parseOutputs(process.env.ALERT_OUTPUTS ?? "console") });
   const fresh = await app.checkAlerts(addresses);
   const feed = await app.alertsFeed(addresses, NaN);

@@ -17,6 +17,8 @@ export const demoBalances = {
   [DEV.bob]: { freeFlop: 1, agentVouchers: 0, minerFeeVouchers: 0, minerBlockVouchers: 0 },
   [DEV.charlie]: { freeFlop: 0, agentVouchers: 9.5, minerFeeVouchers: 0, minerBlockVouchers: 0 },
   [DEV.dave]: { freeFlop: 7.69, agentVouchers: 0, minerFeeVouchers: 89.24, minerBlockVouchers: 0 },
+  [DEV.eve]: { freeFlop: 0.2, agentVouchers: 19.0, minerFeeVouchers: 0, minerBlockVouchers: 0 },
+  [DEV.ferdie]: { freeFlop: 0, agentVouchers: 4.5, minerFeeVouchers: 0, minerBlockVouchers: 0 },
 };
 
 const miner = (name, addr, endpoint, model, extra = {}) => ({
@@ -97,7 +99,44 @@ export function demoTxs(now = DEMO_NOW) {
   };
 }
 
-const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, text: async () => JSON.stringify(body) });
+const reply = (status, body, headers = {}) => ({
+  ok: status >= 200 && status < 300, status,
+  headers: { get: (k) => headers[k.toLowerCase()] ?? headers[k] ?? null },
+  text: async () => JSON.stringify(body),
+});
+
+/** Invented flopmesh /api/leaderboard shape: network totals and a miner-fee top 15, no agent holder list. */
+export const demoNetworkLeaderboard = {
+  ts: "2026-11-30T22:00:00.000Z",
+  minerFee: { ours: 0, total: 51303.68, sharePct: 0, wallets: 444, top15: [{ addr: DEV.dave, bal: 89.24, ourNode: null }] },
+  minerBlock: { ours: 0, total: 0, sharePct: 0 },
+  agent: { ours: 0, total: 60357.27, sharePct: 0, wallets: 128 },
+};
+
+/** Invented explorer /api/sessions page: current channels only (active/revoked). */
+export function demoSessions(now = DEMO_NOW) {
+  return {
+    data: [
+      { id: "alice-session", owner: DEV.alice, delegate: DEV.seven, spending_cap: "9500000000000000000", spent: "0", expires_at: 999, status: "active", created_at: now - 2 * H, block_number: 483000 },
+      { id: "eve-session", owner: DEV.eve, delegate: DEV.seven, spending_cap: "9000000000000000000", spent: "9000000000000000000", expires_at: 999, status: "active", created_at: now - 5 * H, block_number: 482800 },
+      { id: "ferdie-session", owner: DEV.ferdie, delegate: DEV.seven, spending_cap: "4500000000000000000", spent: "0", expires_at: 999, status: "revoked", created_at: now - 8 * H, block_number: 482500 },
+    ],
+    pagination: { total: 3, limit: 100, offset: 0, hasMore: false },
+  };
+}
+
+/** Invented recent explorer transactions: agent opens plus an unrelated miner settle. */
+export function demoPublicTxs(now = DEMO_NOW) {
+  return {
+    data: [
+      tx("computeChannel", "forceOpen", DEV.charlie, now - 6 * H, [DEV.dave]),
+      tx("computeChannel", "forceOpen", DEV.alice, now - 20 * H),
+      tx("computeChannel", "settle", DEV.dave, now - 1 * H, ["0xabc"]),
+    ],
+    pagination: { total: 3, limit: 100, offset: 0, hasMore: false },
+  };
+}
+
 
 /** A fetch() stand-in. `state` lets tests flip the faucet into failure modes. */
 export function demoFetch(state = {}) {
@@ -111,6 +150,29 @@ export function demoFetch(state = {}) {
     if (u.pathname.endsWith("/api/vouchers")) return reply(200, vouchersReply((u.searchParams.get("address") ?? "").split(",").filter(Boolean), state.balances ?? demoBalances));
     if (u.pathname.endsWith("/api/miners")) return u.hostname.includes("sslip") ? (state.minersBDown ? reply(502, {}) : reply(200, demoMiners2)) : reply(200, demoMiners);
     if (u.hostname === "api.github.com") return state.githubDown ? reply(403, { message: "rate limited" }) : reply(200, demoIssues);
+    if (u.pathname.endsWith("/api/leaderboard")) {
+      return state.leaderboardDown ? reply(503, { error: "busy" }) : reply(200, state.networkLeaderboard ?? demoNetworkLeaderboard);
+    }
+    if (u.pathname.endsWith("/api/sessions")) {
+      if (state.sessionsDown) {
+        const hdr = state.sessionsRetryAfter != null ? { "retry-after": String(state.sessionsRetryAfter) } : {};
+        return reply(503, { error: "Era-T reader unavailable" }, hdr);
+      }
+      const all = state.sessions ?? demoSessions(state.now?.() ?? DEMO_NOW);
+      const limit = Math.max(1, Number(u.searchParams.get("limit") ?? all.pagination?.limit ?? 20));
+      const offset = Math.max(0, Number(u.searchParams.get("offset") ?? 0));
+      const owner = u.searchParams.get("owner");
+      const rows = (all.data ?? []).filter((s) => !owner || s.owner === owner);
+      return reply(200, { data: rows.slice(offset, offset + limit), pagination: { total: rows.length, limit, offset, hasMore: offset + limit < rows.length } });
+    }
+    if (u.pathname === "/api/transactions" || u.pathname.endsWith("/api/transactions") && !u.pathname.includes("/accounts/")) {
+      if (state.publicTxsDown) return reply(503, { error: "Era-T reader unavailable" });
+      const all = state.publicTxs ?? demoPublicTxs(state.now?.() ?? DEMO_NOW);
+      const limit = Math.max(1, Number(u.searchParams.get("limit") ?? 50));
+      const offset = Math.max(0, Number(u.searchParams.get("offset") ?? 0));
+      const rows = all.data ?? [];
+      return reply(200, { data: rows.slice(offset, offset + limit), pagination: { total: rows.length, limit, offset, hasMore: offset + limit < rows.length } });
+    }
     return reply(404, { error: "not found" });
   };
 }

@@ -11,6 +11,11 @@ import {
   normalizeVouchers, faucetStatus, pushHistory, stateChanges, uptimePct, stuckClaimReports,
   normalizeMiners, mergeMiners, operatorConcentration, nudge, FIRST_ELIGIBLE_BLOCK,
 } from "../src/core.mjs";
+import {
+  normalizeNetworkLeaderboard, collectPublicWallets, mergeWalletSet, rankRows, nextSnapshot,
+  retryAt, shouldRefresh, DATA_LIMITS, VOUCHER_BATCH, DEFAULT_MAX_WALLETS,
+  DEFAULT_SESSION_LIMIT, DEFAULT_SESSION_PAGES, DEFAULT_TX_LIMIT, DEFAULT_TX_PAGES,
+} from "../src/leaderboard.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -39,6 +44,11 @@ export function defaultConfig(env = process.env) {
     alertAddresses: env.ALERT_ADDRESSES ?? "",
     alertOutputs: parseOutputs(env.ALERT_OUTPUTS ?? (env.ALERT_ADDRESSES ? "console" : "")),
     alertPollMs: Number(env.ALERT_POLL_MS ?? 300_000),
+    // Leaderboard: opt-in addresses plus wallets already visible on the public explorer.
+    leaderboardApi: (env.FLOP_LEADERBOARD_API ?? "https://flopmesh.com/api/leaderboard").replace(/\/$/, ""),
+    leaderboardAddresses: env.LEADERBOARD_ADDRESSES ?? "",
+    leaderboardMaxWallets: Number(env.LEADERBOARD_MAX_WALLETS ?? DEFAULT_MAX_WALLETS),
+    leaderboardCacheMs: Number(env.LEADERBOARD_CACHE_MS ?? 60_000),
   };
 }
 
@@ -69,7 +79,7 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
       const text = await res.text();
       let json = null;
       try { json = JSON.parse(text); } catch { /* not json */ }
-      return { status: res.status, ok: res.ok, json };
+      return { status: res.status, ok: res.ok, json, headers: res.headers ?? null };
     } finally { clearTimeout(t); }
   }
 
@@ -104,6 +114,144 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     const r = await getJson(`${config.explorerUrl}/api/accounts/${address}/transactions`);
     return r.ok ? { ok: true, txs: r.json } : { ok: false, http: r.status, txs: [] };
   }, now);
+
+  /* ---------------------------- leaderboard --------------------------- */
+  const leaderboardFile = join(config.dataDir, "leaderboard-snapshot.json");
+  let leaderboardSnap = null;
+  try { if (existsSync(leaderboardFile)) leaderboardSnap = JSON.parse(readFileSync(leaderboardFile, "utf8")); } catch { leaderboardSnap = null; }
+
+  const pageCache = new Map();
+  async function fetchPages(base, { limit, pages, cacheKey }) {
+    const ttl = config.leaderboardCacheMs;
+    const t = now();
+    const hit = pageCache.get(cacheKey);
+    if (hit && !shouldRefresh({ lastAt: hit.at, ttlMs: ttl, retryAfterAt: hit.retryAfterAt, now: t }) && hit.value) return hit.value;
+    const rows = [];
+    const warnings = [];
+    let pagination = null;
+    let retryAfterAt = null;
+    for (let i = 0; i < pages; i++) {
+      const r = await getJson(`${base}?limit=${limit}&offset=${i * limit}`);
+      if (!r.ok) {
+        warnings.push(`${base} offset ${i * limit} HTTP ${r.status}`);
+        retryAfterAt = retryAt(r.status, r.headers, t) ?? retryAfterAt;
+        break;
+      }
+      const chunk = r.json?.data ?? r.json?.transactions ?? (Array.isArray(r.json) ? r.json : []);
+      pagination = r.json?.pagination ?? pagination;
+      rows.push(...chunk);
+      if (pagination && pagination.hasMore === false) break;
+      if (chunk.length < limit) break;
+    }
+    const value = { rows, pagination, warnings, retryAfterAt, stale: false };
+    if (rows.length || !hit?.value) pageCache.set(cacheKey, { at: t, value, retryAfterAt });
+    else {
+      // Keep the last good page and back off; do not retry immediately after a 503.
+      const stale = { ...hit.value, warnings: [...(hit.value.warnings ?? []), ...warnings], stale: true, retryAfterAt };
+      pageCache.set(cacheKey, { at: hit.at, value: stale, retryAfterAt });
+      return stale;
+    }
+    return value;
+  }
+
+  const networkRaw = cached(config.leaderboardCacheMs, async () => {
+    const r = await getJson(config.leaderboardApi);
+    if (!r.ok) return { ok: false, http: r.status, error: r.json?.error ?? `HTTP ${r.status}`, retryAfterAt: retryAt(r.status, r.headers, now()) };
+    return { http: r.status, ...normalizeNetworkLeaderboard(r.json) };
+  }, now);
+
+  async function vouchersFor(addresses) {
+    const accounts = [];
+    const warnings = [];
+    let head = null, network = null, ok = true;
+    for (let i = 0; i < addresses.length; i += VOUCHER_BATCH) {
+      const batch = addresses.slice(i, i + VOUCHER_BATCH);
+      try {
+        const v = await vouchersRaw(batch.join(","));
+        if (!v.ok) { ok = false; warnings.push(`voucher index failed for a batch of ${batch.length}${v.http ? ` (HTTP ${v.http})` : v.error ? `: ${v.error}` : ""}`); }
+        accounts.push(...(v.accounts ?? []));
+        if (v.head != null) head = v.head;
+        if (v.network) network = v.network;
+      } catch (e) {
+        ok = false;
+        warnings.push(`voucher index failed for a batch of ${batch.length}: ${e?.message ?? e}`);
+      }
+    }
+    const have = new Set(accounts.map((a) => a.address));
+    for (const a of addresses) {
+      if (!have.has(a)) accounts.push({ address: a, freeFlop: 0, agentVouchers: 0, minerFeeVouchers: 0, minerBlockVouchers: 0, agentSharePct: 0 });
+    }
+    return { ok, accounts, head, network, warnings };
+  }
+
+  async function leaderboard(addressParam = "") {
+    const t = now();
+    const asked = parseAddressList(addressParam);
+    const configured = parseAddressList(config.leaderboardAddresses).valid;
+    const optIn = [];
+    const seen = new Set();
+    for (const a of [...asked.valid, ...configured]) if (!seen.has(a)) { seen.add(a); optIn.push(a); }
+    const [net, sess, pubTx] = await Promise.all([
+      networkRaw("network").catch((e) => ({ ok: false, error: String(e?.message ?? e), warnings: [String(e?.message ?? e)] })),
+      fetchPages(`${config.explorerUrl}/api/sessions`, { limit: DEFAULT_SESSION_LIMIT, pages: DEFAULT_SESSION_PAGES, cacheKey: "sessions" })
+        .catch((e) => ({ rows: [], warnings: [String(e?.message ?? e)] })),
+      fetchPages(`${config.explorerUrl}/api/transactions`, { limit: DEFAULT_TX_LIMIT, pages: DEFAULT_TX_PAGES, cacheKey: "public-txs" })
+        .catch((e) => ({ rows: [], warnings: [String(e?.message ?? e)] })),
+    ]);
+    const publicWallets = collectPublicWallets({ sessions: sess.rows ?? [], txs: pubTx.rows ?? [] });
+    const merged = mergeWalletSet({ optIn, publicWallets, maxTotal: config.leaderboardMaxWallets });
+    const stats = new Map(merged.wallets.map((w) => [w.address, w]));
+    const addrs = merged.wallets.map((w) => w.address);
+    const vouchers = addrs.length ? await vouchersFor(addrs) : { ok: true, accounts: [], warnings: [], network: null, head: null };
+    const networkAgentTotal = net.ok ? net.agentVouchers : (vouchers.network?.agentTotal ?? 0);
+    const ranked = rankRows({ accounts: vouchers.accounts, stats, prev: leaderboardSnap, networkAgentTotal, now: t });
+    const rows = ranked.map((r) => ({ ...r, explorer: `${config.explorerUrl}/account/${r.address}` }));
+    leaderboardSnap = nextSnapshot(rows, { now: t, prev: leaderboardSnap });
+    try { mkdirSync(config.dataDir, { recursive: true }); writeFileSync(leaderboardFile, JSON.stringify(leaderboardSnap)); } catch { /* read-only fs is fine */ }
+    const warnings = [...(net.warnings ?? []), ...(sess.warnings ?? []), ...(pubTx.warnings ?? []), ...(vouchers.warnings ?? [])];
+    if (sess.stale) warnings.push("explorer /api/sessions failed; used the last cached page");
+    if (pubTx.stale) warnings.push("explorer /api/transactions failed; used the last cached page");
+    return {
+      generatedAt: new Date(t).toISOString(),
+      demo: config.demo === true,
+      firstEligibleBlock: FIRST_ELIGIBLE_BLOCK,
+      network: net.ok
+        ? { ok: true, asOf: net.asOf, agentVouchers: net.agentVouchers, agentWallets: net.agentWallets, minerFeeVouchers: net.minerFeeVouchers, minerFeeWallets: net.minerFeeWallets, minerTop15: net.minerTop15, source: config.leaderboardApi }
+        : { ok: false, error: net.error ?? "network leaderboard unavailable", source: config.leaderboardApi },
+      coverage: {
+        listed: rows.length,
+        optIn: merged.optIn,
+        public: rows.filter((r) => r.sources.some((s) => s.startsWith("public"))).length,
+        networkAgentWallets: net.ok ? net.agentWallets : null,
+        capped: merged.capped,
+        maxWallets: merged.maxTotal,
+      },
+      movementWindow: {
+        from: leaderboardSnap.baselineAt ? new Date(leaderboardSnap.baselineAt).toISOString() : null,
+        to: new Date(t).toISOString(),
+      },
+      limits: {
+        notes: DATA_LIMITS,
+        voucherBatch: VOUCHER_BATCH,
+        sessionLimit: DEFAULT_SESSION_LIMIT,
+        sessionPages: DEFAULT_SESSION_PAGES,
+        txLimit: DEFAULT_TX_LIMIT,
+        txPages: DEFAULT_TX_PAGES,
+        cacheMs: config.leaderboardCacheMs,
+      },
+      warnings,
+      rows,
+      addresses: { valid: optIn, invalid: asked.invalid },
+      sources: {
+        vouchers: config.voucherApi,
+        networkLeaderboard: config.leaderboardApi,
+        explorer: config.explorerUrl,
+        sessions: `${config.explorerUrl}/api/sessions`,
+        transactions: `${config.explorerUrl}/api/transactions`,
+      },
+      head: vouchers.head ?? null,
+    };
+  }
 
   /* ------------------------------ alerts ------------------------------ */
   const alertsFile = join(config.dataDir, "alerts.json");
@@ -240,6 +388,7 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
       if (url.pathname === "/api/miners") { const m = await minersRaw("miners"); return send(res, 200, { list: m, concentration: operatorConcentration(m) }); }
       if (url.pathname === "/api/reports") return send(res, 200, await reportsRaw("reports"));
       if (url.pathname === "/api/alerts") return send(res, 200, await alertsFeed(url.searchParams.get("address") ?? "", Number(url.searchParams.get("since"))));
+      if (url.pathname === "/api/leaderboard") return send(res, 200, await leaderboard(url.searchParams.get("address") ?? ""));
       if (url.pathname === "/api/health") return send(res, 200, { ok: true, samples: history.length });
       if (url.pathname.startsWith("/api/")) return send(res, 404, { error: "not found" });
     } catch (e) {
@@ -265,11 +414,16 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     probe,
     checkAlerts,
     alertsFeed,
+    leaderboard,
     get alertState() { return alertState; },
     get history() { return history; },
+    get leaderboardSnap() { return leaderboardSnap; },
     start() {
       return new Promise((resolve) => server.listen(config.port, config.host, () => {
-        if (config.pollMs > 0) { probe(); timer = setInterval(probe, config.pollMs); timer.unref?.(); }
+        if (config.pollMs > 0) {
+          const tick = () => { probe(); leaderboard("").catch((e) => console.error(`leaderboard: ${e?.message ?? e}`)); };
+          tick(); timer = setInterval(tick, config.pollMs); timer.unref?.();
+        }
         if (config.alertAddresses && config.alertPollMs > 0) {
           const run = () => checkAlerts().catch((e) => console.error(`alerts: ${e?.message ?? e}`));
           run(); alertTimer = setInterval(run, config.alertPollMs); alertTimer.unref?.();

@@ -16,7 +16,7 @@ mkdirSync(out, { recursive: true });
 
 const browser = await chromium.launch();
 const shots = [
-  ["wallets", "light"], ["wallets", "dark"], ["faucet", "light"], ["miners", "light"], ["stuck", "light"], ["alerts", "light"], ["alerts", "dark"], ["rules", "light"],
+  ["wallets", "light"], ["wallets", "dark"], ["faucet", "light"], ["miners", "light"], ["stuck", "light"], ["alerts", "light"], ["alerts", "dark"], ["leaderboard", "light"], ["leaderboard", "dark"], ["rules", "light"],
 ];
 for (const [tab, scheme] of shots) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, colorScheme: scheme, reducedMotion: "reduce", deviceScaleFactor: 1 });

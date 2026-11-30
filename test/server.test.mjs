@@ -6,14 +6,14 @@ import { join } from "node:path";
 import { createApp, defaultConfig } from "../server/app.mjs";
 import { DEV, demoFetch } from "../src/demo-fixtures.mjs";
 
-function setup(state = {}, { now = () => Date.parse("2026-11-30T22:00:00Z") } = {}) {
+function setup(state = {}, { now = () => Date.parse("2026-11-30T22:00:00Z"), config = {} } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "fvt-"));
   mkdirSync(join(dir, "web"), { recursive: true });
   writeFileSync(join(dir, "web/index.html"), "<!doctype html><title>t</title>");
   const calls = [];
   const f = demoFetch(state);
   const fetchImpl = (url, opts) => { calls.push(String(url)); return f(url, opts); };
-  const cfg = { ...defaultConfig({}), port: 0, pollMs: 0, dataDir: join(dir, "data"), webDir: join(dir, "web") };
+  const cfg = { ...defaultConfig({}), port: 0, pollMs: 0, dataDir: join(dir, "data"), webDir: join(dir, "web"), ...config };
   return { app: createApp(cfg, { fetchImpl, now }), calls };
 }
 
@@ -105,5 +105,78 @@ test("http: api routes, read-only methods, static files and traversal", async ()
     assert.match(await html.text(), /<title>t<\/title>/);
     assert.equal((await fetch(`${base}/..%2f..%2fetc%2fpasswd.txt`)).status, 404);
     assert.equal((await fetch(`${base}/api/overview`)).headers.get("cache-control"), "no-store");
+  });
+});
+
+test("leaderboard: opt-in plus public explorer wallets, ranked, no favourite flag", async () => {
+  const { app, calls } = setup();
+  const board = await app.leaderboard(`${DEV.alice},${DEV.bob}`);
+  const addrs = board.rows.map((r) => r.address);
+  assert.ok(addrs.includes(DEV.alice) && addrs.includes(DEV.bob));
+  assert.ok(addrs.includes(DEV.eve) && addrs.includes(DEV.ferdie) && addrs.includes(DEV.charlie), "public session owners and open senders appear");
+  assert.ok(!addrs.includes(DEV.dave), "miner settle sender is not added as an agent");
+  assert.equal(board.rows[0].address, DEV.alice);
+  assert.equal(board.rows[0].rank, 1);
+  assert.equal(board.rows[0].agentVouchers, 38);
+  assert.ok(board.rows[0].sources.includes("opt_in"));
+  assert.ok(board.rows[0].sources.includes("public_session"));
+  assert.equal(board.network.ok, true);
+  assert.equal(board.network.agentWallets, 128);
+  assert.equal(board.coverage.optIn, 2);
+  assert.ok(board.limits.notes.length >= 5);
+  assert.ok(!board.rows.some((r) => "highlight" in r || "isOurs" in r || "featured" in r));
+  assert.ok(calls.some((c) => c.includes("/api/leaderboard")));
+  assert.ok(calls.some((c) => c.includes("/api/sessions")));
+  assert.ok(calls.some((c) => c.includes("/api/transactions")));
+  assert.ok(calls.filter((c) => c.includes("/api/vouchers")).length >= 1);
+});
+
+test("leaderboard: second pass records movement and a settlement event", async () => {
+  const state = { balances: {
+    [DEV.alice]: { freeFlop: 0.3, agentVouchers: 38, minerFeeVouchers: 0, minerBlockVouchers: 0 },
+    [DEV.eve]: { freeFlop: 0.2, agentVouchers: 19, minerFeeVouchers: 0, minerBlockVouchers: 0 },
+  } };
+  const now = { t: Date.parse("2026-11-30T20:00:00Z") };
+  const { app } = setup(state, { now: () => now.t });
+  const first = await app.leaderboard(DEV.alice);
+  const alice0 = first.rows.find((r) => r.address === DEV.alice);
+  assert.equal(alice0.movement, "new");
+  assert.equal(alice0.settledSessions, 0);
+  state.balances[DEV.alice].agentVouchers = 47.5;
+  now.t += 3600e3;
+  const second = await app.leaderboard(DEV.alice);
+  const alice = second.rows.find((r) => r.address === DEV.alice);
+  assert.equal(alice.movement, "up");
+  assert.equal(alice.agentVouchersDelta, 9.5);
+  assert.equal(alice.settledSessions, 1);
+  assert.equal(alice.settledSessionsDelta, 1);
+});
+
+test("leaderboard: explorer 503 is not retried until Retry-After, even after the cache TTL", async () => {
+  const now = { t: Date.parse("2026-11-30T20:00:00Z") };
+  const { app, calls } = setup(
+    { sessionsDown: true, sessionsRetryAfter: 30 },
+    { now: () => now.t, config: { leaderboardCacheMs: 1_000 } },
+  );
+  const a = await app.leaderboard(DEV.alice);
+  const n = calls.filter((c) => c.includes("/api/sessions")).length;
+  assert.ok(n >= 1);
+  assert.ok(a.warnings.some((w) => /sessions/.test(w) && /503/.test(w)));
+  now.t += 5_000; // past the 1s cache TTL, still inside the 30s Retry-After
+  const b = await app.leaderboard(DEV.alice);
+  assert.equal(calls.filter((c) => c.includes("/api/sessions")).length, n, "respects Retry-After after a 503");
+  assert.ok(a.rows.some((r) => r.address === DEV.alice) && b.rows.some((r) => r.address === DEV.alice));
+});
+
+test("http: GET /api/leaderboard is read-only and listed", async () => {
+  const { app } = setup();
+  await withServer(app, async (base) => {
+    const res = await fetch(`${base}/api/leaderboard?address=${DEV.alice}`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    const board = await res.json();
+    assert.ok(Array.isArray(board.rows));
+    assert.ok(board.rows[0].rank >= 1);
+    assert.equal((await fetch(`${base}/api/leaderboard`, { method: "POST" })).status, 405);
   });
 });
