@@ -98,6 +98,7 @@ test("http: api routes, read-only methods, static files and traversal", async ()
     assert.equal((await fetch(`${base}/api/faucet`)).status, 200);
     assert.equal((await fetch(`${base}/api/miners`)).status, 200);
     assert.equal((await fetch(`${base}/api/reports`)).status, 200);
+    assert.equal((await fetch(`${base}/api/starter-slots`)).status, 200);
     assert.equal((await fetch(`${base}/api/nope`)).status, 404);
     assert.equal((await fetch(`${base}/api/overview`, { method: "POST" })).status, 405);
     const html = await fetch(`${base}/`);
@@ -178,5 +179,48 @@ test("http: GET /api/leaderboard is read-only and listed", async () => {
     assert.ok(Array.isArray(board.rows));
     assert.ok(board.rows[0].rank >= 1);
     assert.equal((await fetch(`${base}/api/leaderboard`, { method: "POST" })).status, 405);
+  });
+});
+
+test("starter-slots: advertised pick, choice for a new 1 FLOP wallet, no spend", async () => {
+  const { app, calls } = setup();
+  const body = await app.starterSlots(DEV.bob);
+  assert.equal(body.readOnly, true);
+  assert.ok(body.slots.some((s) => s.miner === DEV.seven && s.status === "advertised" && s.starterMaxFlop === 0.9));
+  assert.equal(body.accounts[0].choice.address, DEV.seven);
+  assert.equal(body.accounts[0].choice.maxFlop, 0.9);
+  assert.match(body.accounts[0].choice.warning, /not published/);
+  assert.ok(calls.some((c) => c.includes("/pick")));
+  assert.ok(!calls.some((c) => /session\/open|session\/run/.test(c)));
+});
+
+test("starter-slots: 402 used-up pick reports exhausted and does not choose a miner", async () => {
+  const { app } = setup({ starterExhausted: true });
+  const body = await app.starterSlots(DEV.bob);
+  assert.ok(body.slots.every((s) => s.miner !== DEV.seven || s.status === "exhausted"));
+  assert.equal(body.accounts[0].choice.miner, null);
+  assert.equal(body.accounts[0].choice.reason, "exhausted");
+  const o = await app.overview(DEV.bob);
+  assert.equal(o.vouchers.accounts[0].nudge.kind, "below_min");
+});
+
+test("starter-slots: published remaining capacity is passed through", async () => {
+  const { app } = setup({ starterRemaining: 2 });
+  const body = await app.starterSlots(DEV.bob);
+  const slot = body.slots.find((s) => s.miner === DEV.seven);
+  assert.equal(slot.remainingCapacity, 2);
+  assert.equal(slot.capacityPublished, true);
+  assert.equal(body.accounts[0].choice.warning, null);
+});
+
+test("http: GET /api/starter-slots is read-only", async () => {
+  const { app } = setup();
+  await withServer(app, async (base) => {
+    const r = await fetch(`${base}/api/starter-slots?address=${DEV.bob}`);
+    assert.equal(r.status, 200);
+    const body = await r.json();
+    assert.equal(body.readOnly, true);
+    assert.ok(body.slots.length >= 1);
+    assert.equal((await fetch(`${base}/api/starter-slots`, { method: "POST" })).status, 405);
   });
 });

@@ -8,6 +8,7 @@ A read-only dashboard and CLI for FLOP Testnet agents. It shows:
 - **A nudge to spend idle FLOP fairly.** Holding Testnet FLOP earns nothing. For each wallet the tracker says what to do next and picks the least-loaded miner that passes an independence check (no self-pay, no paying your own operator, no wash loops). It hands you a CLI command *template* to run yourself.
 - **Wallet alerts.** Tells you when a wallet's faucet refill opens (24h after its last grant, once that grant was spent on a settled session), when a session settles and new Agent vouchers appear, and when a session times out instead. Sends to the console, a webhook, or an ntfy-style topic, and serves a feed at `/api/alerts`. Still keyless.
 - **Public voucher leaderboard.** Ranks wallets by Agent vouchers, observed settled sessions and recent movement. A wallet is listed only if it is opted in or already visible on the public Testnet explorer. No wallet is highlighted. Feed: `/api/leaderboard`.
+- **Starter-slot finder.** Before committing a first-grant spend, it lists which independent miners currently advertise starter sessions: size, model, usual min escrow, load, and remaining capacity when the operator publishes a count. Keyless and read-only.
 
 ![Wallets](docs/screenshots/wallets-light.png)
 
@@ -29,7 +30,7 @@ Several good community tools already exist. This one fills a different gap:
 
 Things it does that we did not find elsewhere:
 
-1. **Below-min-escrow detection.** The agent lane's first grant is 1 FLOP, but most miners ask for 3.5–8.5 FLOP, and the 10 FLOP refills need a finalized spend of the last grant. The tracker spots this deadlock and, when a listed operator says it serves a one-off starter session (for example 0.9 FLOP per new wallet), points the wallet at it.
+1. **Below-min-escrow detection and starter-slot discovery.** The agent lane's first grant is 1 FLOP, but most miners ask for 3.5–8.5 FLOP (or more), and the 10 FLOP refills need a finalized spend of the last grant. The tracker spots this deadlock, lists operators that advertise a one-off starter session (for example 0.9 FLOP for a new wallet that holds less than 3.5 FLOP), and will not point a wallet at a source that reports today's places are already taken.
 2. **Fairness checks** (`checkSpend` in `src/core.mjs`): refuses self-pay, paying between your own tracked wallets, paying an operator you run, and paying back a miner that paid you in the last 7 days.
 3. **Operator concentration** across merged miner lists, so agents do not all pile onto one fleet.
 
@@ -52,6 +53,8 @@ Open the page, paste one or more SS58 addresses, press **Track**. Addresses stay
 node src/cli.mjs check 5F...,5G...          # JSON: faucet state, vouchers, nudge per wallet
 node src/cli.mjs check 5F... --others       # addresses are not yours: skip the self-pay check between them
 node src/cli.mjs alerts 5F...,5G...         # one alert pass (for cron): prints new events and refill status
+node src/cli.mjs starter-slots              # which miners advertise starter sessions right now
+node src/cli.mjs starter-slots 5F... --model qwen/qwen3-1.7b   # also choose a miner for this wallet
 node src/cli.mjs leaderboard                # public board (opt-in env + explorer-visible wallets)
 node src/cli.mjs leaderboard 5F...,5G...    # same, plus these opt-in addresses
 ```
@@ -67,6 +70,7 @@ All `GET`, JSON, cached for 15–30 s (issue search for 15 min).
 | `/api/miners` | merged miner list and operator concentration |
 | `/api/reports` | stuck-claim issue reports |
 | `/api/alerts?address=a,b&since=<ms>` | refill status per wallet and recent alert events (newest first). Hook and topic URLs are masked |
+| `/api/starter-slots?address=a&model=` | advertised starter sessions, load, remaining capacity when published, and an optional per-wallet choice. Never opens a session |
 | `/api/leaderboard?address=a,b` | public Agent-voucher leaderboard (opt-in addresses unioned with explorer-visible wallets) |
 
 ### Configuration
@@ -76,7 +80,7 @@ All `GET`, JSON, cached for 15–30 s (issue search for 15 min).
 | `HOST`, `PORT` | `127.0.0.1`, `8787` |
 | `FLOP_FAUCET_URL` | `https://faucet.flop.network` |
 | `FLOP_VOUCHER_API` | `https://flopmesh.com/api/vouchers` (community voucher index, up to 50 addresses per call) |
-| `FLOP_MINER_SOURCES` | `https://flopmesh.com/api/miners,https://live.138-201-203-184.sslip.io/api/miners#starter=0.9` (comma separated; `#starter=0.9` marks a source that says it serves one starter session at that size) |
+| `FLOP_MINER_SOURCES` | `https://flopmesh.com/api/miners,https://live.138-201-203-184.sslip.io/api/miners#starter=0.9&terms=https://raw.githubusercontent.com/Tayadesu/flop-testnet-miners/main/miners.json` (comma separated; `#starter=0.9` marks a starter size; optional `terms=` and `pick=` point at the operator's policy file and pick endpoint) |
 | `FLOP_EXPLORER_URL` | `https://testnet.flopscan.io` |
 | `FLOP_ISSUES_REPO` | `flop-labs/network` |
 | `OWN_OPERATORS` | empty. Endpoint domains you run, so they are never suggested |
@@ -102,6 +106,27 @@ All `GET`, JSON, cached for 15–30 s (issue search for 15 min).
 | `is_miner` | the address is a listed miner | nothing: it earns miner-fee vouchers from other agents |
 
 Agent vouchers mint 1:1 per FLOP paid on a settled session to an independent miner, from block 448,897 onward. The estimate shown is that 1:1 figure, not a promise.
+
+## Starter-slot finder
+
+A starter session is an operator policy, not a chain or SDK primitive. `@flop-labs/cli` 0.10.5 and `@flop-labs/sdk` 0.14.0 open sessions against a signed offer's `minEscrow` (or a higher force-path floor). Some independent operators also serve a smaller first session so a 1 FLOP faucet grant can settle and unlock the 10 FLOP refill.
+
+How operators advertise this, from public docs and read-only probes (no session was opened):
+
+| Source | What it publishes | Starter sessions |
+| --- | --- | --- |
+| `GET https://flopmesh.com/api/miners`, `/live`, `/api/session-offers` | Ready miners, model, load, listed `minEscrowFlop`, signed-offer `minEscrow` | None. Signed offers currently ask for 8.5 FLOP; the live list may show a higher listed minimum. |
+| Miner `GET /session/info` and `GET /v1/models` | Require a bearer (HTTP 401 on public GET) | Not readable without credentials. This tracker does not call them. |
+| Tayadesu `GET /api/miners`, `/live`, `/pick?model=&flop=`, and `miners.json` `terms.starter` | Normal min escrow (3.5 FLOP, can move), recommended 7–9.9 FLOP, and a starter of **0.9 FLOP once per new wallet that holds less than 3.5 FLOP**, limited per day across the fleet | `/pick?flop=0.9` returns a miner and the command. It does not currently publish a remaining-count field. When the day's places are taken, **session open** answers HTTP 402 and the open is refunded in full at expiry. |
+
+The finder therefore:
+
+1. Reads every configured miner list (and `#starter=` / `terms=` policy).
+2. Asks each starter source's `/pick?flop=<size>&model=` (GET only).
+3. Lists miners with size, model, usual min escrow, signed-offer min escrow when the offer index publishes it, waiting / in-progress load, and remaining capacity **if** the JSON includes a count (`remaining`, `slotsLeft`, and similar keys).
+4. Chooses a least-loaded fair miner for an eligible wallet (`chooseStarterMiner` in `src/starter-slots.mjs`). The flop-voucher-earner routine should call that function on a fresh snapshot and must still treat a 402 at open as "not now".
+
+`/pick` returning 200 with a miner is **not** a reservation. Ask again immediately before opening a session.
 
 ## Alerts
 
@@ -181,8 +206,9 @@ src/ss58.mjs           SS58 checksum and address-list parsing (no deps)
 src/core.mjs           pure logic: vouchers, faucet state, stuck reports, miners, fairness, nudges
 src/demo-fixtures.mjs  offline fixtures (dev keys, invented numbers) for demo and tests
 src/alerts.mjs         pure alert logic: wallet activity, refill status, event diffs, outputs
+src/starter-slots.mjs  pure logic: starter policy, pick probes, capacity, chooseStarterMiner
 src/leaderboard.mjs    pure leaderboard logic: public wallet set, ranking, movement, rate-limit helpers
-src/cli.mjs            JSON CLI (check, alerts, leaderboard)
+src/cli.mjs            JSON CLI (check, alerts, starter-slots, leaderboard)
 server/app.mjs         read-only proxy + cache + faucet history + static UI
 web/                   Vite + React page built only from Arc UI free components
 scripts/arc-add.mjs    vendors Arc free items from the public uiarc.dev registry

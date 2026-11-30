@@ -46,3 +46,53 @@ export interface LeaderboardFeed {
   sources: { vouchers: string; networkLeaderboard: string; explorer: string; sessions: string; transactions: string };
   head: number | null;
 }
+
+export type SlotStatus = "advertised" | "open" | "exhausted" | "busy" | "unreachable" | "unsupported";
+export interface StarterSlot {
+  name: string;
+  miner: string;
+  endpoint: string;
+  model: string | null;
+  operator: string | null;
+  source: string | null;
+  ready: boolean;
+  waiting: number;
+  inProgress: number;
+  latencyMs: number | null;
+  minEscrowFlop: number | null;
+  offerMinEscrowFlop: number | null;
+  recommendedEscrowFlop: number | null;
+  starterMaxFlop: number;
+  walletMaxFlop: number;
+  status: SlotStatus;
+  remainingCapacity: number | null;
+  capacityPublished: boolean;
+  recommended: boolean;
+  note: string | null;
+  who: string | null;
+  availability: string | null;
+  termsUrl: string | null;
+}
+export interface StarterChoice {
+  miner: string | null;
+  address?: string;
+  endpoint?: string;
+  model?: string;
+  operator?: string;
+  maxFlop?: number;
+  command?: string;
+  warning?: string | null;
+  reason?: string;
+  message?: string;
+}
+export interface StarterSlotsFeed {
+  generatedAt: string;
+  readOnly: boolean;
+  notes: string[];
+  summary: { sources: number; operators: string[]; models: string[]; listed: number; advertised: number; ready: number; exhausted: number; remainingCapacity: number | null; capacityPublished: boolean };
+  slots: StarterSlot[];
+  eligibility: { ok: boolean; reason: string; message?: string } | null;
+  choice: StarterChoice | null;
+  accounts: { address: string; freeFlop: number; agentVouchers: number; choice: StarterChoice }[];
+}
+
