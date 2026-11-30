@@ -1,7 +1,7 @@
 {
   "name": "flop-voucher-tracker",
-  "version": "0.2.0",
-  "description": "Read-only tracker for FLOP Testnet Agent vouchers per wallet, faucet health and stuck-claim reports, with nudges to spend idle grants on independent miners.",
+  "version": "0.3.0",
+  "description": "Read-only tracker for FLOP Testnet Agent vouchers per wallet, a public voucher leaderboard, faucet health and stuck-claim reports, with nudges to spend idle grants on independent miners.",
   "license": "MIT",
   "author": "HuKiFl1",
   "type": "module",

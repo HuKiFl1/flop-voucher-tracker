@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
 import { createApp, defaultConfig } from "./app.mjs";
 import { parseOutputs } from "../src/alerts.mjs";
 
@@ -13,6 +15,21 @@ if (demo) {
   fetchImpl = fx.demoFetch(demoState);
   cfg.dataDir = `${cfg.dataDir}/demo`;
   cfg.alertAddresses = cfg.alertAddresses || [fx.DEV.alice, fx.DEV.bob, fx.DEV.charlie].join(",");
+  cfg.leaderboardAddresses = cfg.leaderboardAddresses || [fx.DEV.alice, fx.DEV.bob, fx.DEV.charlie].join(",");
+  // A 3h-old baseline so the Leaderboard tab has movement to show on first load.
+  const snapFile = join(cfg.dataDir, "leaderboard-snapshot.json");
+  if (!existsSync(snapFile)) {
+    const at = Date.now() - 3 * 3600e3;
+    const baseline = {
+      [fx.DEV.alice]: { rank: 2, agentVouchers: 28.5, settledSessions: 3 },
+      [fx.DEV.bob]: { rank: 5, agentVouchers: 0, settledSessions: 0 },
+      [fx.DEV.charlie]: { rank: 3, agentVouchers: 9.5, settledSessions: 1 },
+      [fx.DEV.eve]: { rank: 1, agentVouchers: 22, settledSessions: 2 },
+      [fx.DEV.ferdie]: { rank: 4, agentVouchers: 4.5, settledSessions: 1 },
+    };
+    mkdirSync(cfg.dataDir, { recursive: true });
+    writeFileSync(snapFile, JSON.stringify({ at, baselineAt: at, baseline, current: baseline }));
+  }
   if (!process.env.ALERT_OUTPUTS) cfg.alertOutputs = parseOutputs("console,webhook=https://hooks.example/demo,ntfy=https://ntfy.example/demo-topic");
   cfg.alertPollMs = 0;
 }

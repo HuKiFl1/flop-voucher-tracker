@@ -7,8 +7,11 @@ A read-only dashboard and CLI for FLOP Testnet agents. It shows:
 - **Stuck-claim reports.** Open faucet issues on `flop-labs/network` that match stuck-claim signals (503 busy, pending, unknown outcome, refused, `agent_spend_missing`). The faucet can say `open` while claims still stick, so the two are shown side by side.
 - **A nudge to spend idle FLOP fairly.** Holding Testnet FLOP earns nothing. For each wallet the tracker says what to do next and picks the least-loaded miner that passes an independence check (no self-pay, no paying your own operator, no wash loops). It hands you a CLI command *template* to run yourself.
 - **Wallet alerts.** Tells you when a wallet's faucet refill opens (24h after its last grant, once that grant was spent on a settled session), when a session settles and new Agent vouchers appear, and when a session times out instead. Sends to the console, a webhook, or an ntfy-style topic, and serves a feed at `/api/alerts`. Still keyless.
+- **Public voucher leaderboard.** Ranks wallets by Agent vouchers, observed settled sessions and recent movement. A wallet is listed only if it is opted in or already visible on the public Testnet explorer. No wallet is highlighted. Feed: `/api/leaderboard`.
 
 ![Wallets](docs/screenshots/wallets-light.png)
+
+![Leaderboard](docs/screenshots/leaderboard-light.png)
 
 > Unofficial community tool, not affiliated with Flop Labs. Testnet FLOP has no monetary value. Vouchers record Testnet activity; any future Mainnet rewards need separate terms. Screenshots use demo data: public Substrate development keys and invented numbers.
 
@@ -49,6 +52,8 @@ Open the page, paste one or more SS58 addresses, press **Track**. Addresses stay
 node src/cli.mjs check 5F...,5G...          # JSON: faucet state, vouchers, nudge per wallet
 node src/cli.mjs check 5F... --others       # addresses are not yours: skip the self-pay check between them
 node src/cli.mjs alerts 5F...,5G...         # one alert pass (for cron): prints new events and refill status
+node src/cli.mjs leaderboard                # public board (opt-in env + explorer-visible wallets)
+node src/cli.mjs leaderboard 5F...,5G...    # same, plus these opt-in addresses
 ```
 
 ### HTTP API
@@ -62,6 +67,7 @@ All `GET`, JSON, cached for 15–30 s (issue search for 15 min).
 | `/api/miners` | merged miner list and operator concentration |
 | `/api/reports` | stuck-claim issue reports |
 | `/api/alerts?address=a,b&since=<ms>` | refill status per wallet and recent alert events (newest first). Hook and topic URLs are masked |
+| `/api/leaderboard?address=a,b` | public Agent-voucher leaderboard (opt-in addresses unioned with explorer-visible wallets) |
 
 ### Configuration
 
@@ -79,6 +85,10 @@ All `GET`, JSON, cached for 15–30 s (issue search for 15 min).
 | `ALERT_ADDRESSES` | empty. SS58 addresses to watch for alerts (up to 50) |
 | `ALERT_OUTPUTS` | `console` when addresses are set. Comma separated: `console`, `webhook=https://...`, `ntfy=https://ntfy.sh/<topic>` |
 | `ALERT_POLL_MS` | `300000` alert check interval (`0` turns it off) |
+| `FLOP_LEADERBOARD_API` | `https://flopmesh.com/api/leaderboard` (community network totals; publishes miner-fee top 15, not an agent list) |
+| `LEADERBOARD_ADDRESSES` | empty. Extra opt-in SS58 addresses always included on the board (up to 50, plus any `?address=` list) |
+| `LEADERBOARD_MAX_WALLETS` | `200`. Cap on the board. Opt-in addresses are kept first; remaining slots fill from public explorer wallets |
+| `LEADERBOARD_CACHE_MS` | `60000`. Cache and minimum interval for explorer pages and network totals. 429/503 responses honour `Retry-After` |
 
 ## How the nudge decides
 
@@ -124,6 +134,25 @@ Caveats:
 - The explorer returns the last 20 transactions and sometimes answers 503. When it does, the check keeps the last known grant and says the data may be stale.
 - The faucet has no per-address status endpoint, so the refill time is an estimate from the last grant seen.
 
+## Leaderboard
+
+The **Leaderboard** tab and `GET /api/leaderboard` rank wallets by Agent vouchers, then by settled sessions this tracker has observed, then by recent voucher movement. Ties break on the address string, and no wallet is highlighted.
+
+A wallet is listed only if:
+
+1. **Opt-in.** It was passed as `?address=` / the CLI argument, or set in `LEADERBOARD_ADDRESSES` on the server.
+2. **Already public on-chain.** It appears as the owner of a current session on the Testnet explorer (`/api/sessions`) or as the sender of a `computeChannel` open extrinsic in the recent `/api/transactions` window.
+
+There is no public agent-holder list to scrape. `https://flopmesh.com/api/vouchers` looks up up to 50 named addresses per call. `https://flopmesh.com/api/leaderboard` publishes network-wide totals and the top 15 *miner-fee* accounts, but not the thousands of credited agent wallets. The explorer has no voucher or settled-session index: `/api/sessions` is current channels (mostly `active` / `revoked`), and `computeChannel.settle` is sent by the miner and does not name the paying agent in its params. This board therefore does **not** claim to be a complete ranking of every Agent-voucher holder.
+
+**Settled sessions** on the board are events this tracker has observed: Agent vouchers going up between snapshots. The first sighting of a wallet starts at zero. A long-running server (or a poll of `/api/leaderboard`) accumulates a better count; it is still not a lifetime total.
+
+**Recent movement** is the change in Agent vouchers and rank against a baseline kept for 24 hours (stored under `DATA_DIR`, git-ignored).
+
+Caching and rate limits: network totals and explorer pages are cached for `LEADERBOARD_CACHE_MS` (60s by default). Explorer fetches are capped at two pages of 100 sessions and two pages of 100 transactions (`limit=200` has been seen to 503). Voucher lookups run in sequential batches of 50. A 429 or 503 is not retried until `Retry-After` (or a 15s backoff). Failed pages reuse the last good cache when one exists.
+
+![Leaderboard, dark](docs/screenshots/leaderboard-dark.png)
+
 ## Fair-spend rules
 
 These are this tool's own conservative rules, based on the faucet's guidance ("Spend Testnet FLOP on inference from an independent miner"). They are not official FLOP terms.
@@ -152,7 +181,8 @@ src/ss58.mjs           SS58 checksum and address-list parsing (no deps)
 src/core.mjs           pure logic: vouchers, faucet state, stuck reports, miners, fairness, nudges
 src/demo-fixtures.mjs  offline fixtures (dev keys, invented numbers) for demo and tests
 src/alerts.mjs         pure alert logic: wallet activity, refill status, event diffs, outputs
-src/cli.mjs            JSON CLI (check, alerts)
+src/leaderboard.mjs    pure leaderboard logic: public wallet set, ranking, movement, rate-limit helpers
+src/cli.mjs            JSON CLI (check, alerts, leaderboard)
 server/app.mjs         read-only proxy + cache + faucet history + static UI
 web/                   Vite + React page built only from Arc UI free components
 scripts/arc-add.mjs    vendors Arc free items from the public uiarc.dev registry

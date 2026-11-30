@@ -27,3 +27,22 @@ export interface Refill { state: "no_grant" | "cooldown" | "open" | "awaiting_se
 export interface AlertWallet { address: string; watched: boolean; preview?: boolean; agentVouchers: number; freeFlop: number; lastGrantAt: number | null; refill: Refill; explorerOk?: boolean }
 export interface AlertEvent { id: string; at: number; address: string; type: string; severity: "success" | "info" | "warning" | "danger"; title: string; message: string; delivered: { kind: string; ok: boolean }[] }
 export interface AlertsFeed { generatedAt: string; watching: string[]; pollMs: number; outputs: { kind: string; target: string | null }[]; wallets: AlertWallet[]; events: AlertEvent[] }
+
+export interface LeaderboardRow {
+  rank: number; rankDelta: number | null; address: string; explorer: string;
+  agentVouchers: number; agentVouchersDelta: number; agentSharePct: number;
+  minerFeeVouchers: number; freeFlop: number;
+  settledSessions: number; settledSessionsDelta: number; openSessions: number;
+  lastActivityAt: number | null; sources: string[]; movement: "up" | "down" | "steady" | "new";
+}
+export interface LeaderboardFeed {
+  generatedAt: string; demo: boolean; firstEligibleBlock: number;
+  network: { ok: boolean; asOf?: string | null; agentVouchers?: number; agentWallets?: number | null; minerFeeVouchers?: number; minerFeeWallets?: number | null; minerTop15?: number; source: string; error?: string };
+  coverage: { listed: number; optIn: number; public: number; networkAgentWallets: number | null; capped: boolean; maxWallets: number };
+  movementWindow: { from: string | null; to: string };
+  limits: { notes: string[]; voucherBatch: number; sessionLimit: number; sessionPages: number; txLimit: number; txPages: number; cacheMs: number };
+  warnings: string[];
+  rows: LeaderboardRow[];
+  sources: { vouchers: string; networkLeaderboard: string; explorer: string; sessions: string; transactions: string };
+  head: number | null;
+}
