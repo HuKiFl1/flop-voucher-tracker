@@ -14,7 +14,9 @@
 - New **Starter slots** tab (Arc UI).
 - `chooseStarterMiner()` in `src/starter-slots.mjs` for the flop-voucher-earner routine (and any other keyless caller) to pick a miner from a fresh snapshot.
 - Spend nudges no longer recommend a starter miner when the live snapshot says today's places are taken.
-- Still read-only and keyless: no claims, spends or signing.
+- Stdio MCP server (official `@modelcontextprotocol/sdk`) with read-only tools: `get_vouchers`, `refill_status`, `recent_alerts`, plus `starter_slots` and `leaderboard` now that those modules ship in this release.
+- Bin: `flop-voucher-tracker-mcp` (also `flop-voucher-tracker mcp`). On a terminal it prints help and exits; MCP clients that pipe stdin get the server. Pass `--serve` to force stdio.
+- Still read-only and keyless: no claims, spends or signing. The MCP tools never sign, claim or spend.
 
 ## 0.2.0
 

@@ -9,6 +9,7 @@ A read-only dashboard and CLI for FLOP Testnet agents. It shows:
 - **Wallet alerts.** Tells you when a wallet's faucet refill opens (24h after its last grant, once that grant was spent on a settled session), when a session settles and new Agent vouchers appear, and when a session times out instead. Sends to the console, a webhook, or an ntfy-style topic, and serves a feed at `/api/alerts`. Still keyless.
 - **Public voucher leaderboard.** Ranks wallets by Agent vouchers, observed settled sessions and recent movement. A wallet is listed only if it is opted in or already visible on the public Testnet explorer. No wallet is highlighted. Feed: `/api/leaderboard`.
 - **Starter-slot finder.** Before committing a first-grant spend, it lists which independent miners currently advertise starter sessions: size, model, usual min escrow, load, and remaining capacity when the operator publishes a count. Keyless and read-only.
+- **MCP server.** A stdio MCP server so an agent can call `get_vouchers`, `refill_status`, `recent_alerts`, `starter_slots` and `leaderboard`. Read-only and keyless, same rules as the rest of the tracker.
 
 ![Wallets](docs/screenshots/wallets-light.png)
 
@@ -57,6 +58,7 @@ node src/cli.mjs starter-slots              # which miners advertise starter ses
 node src/cli.mjs starter-slots 5F... --model qwen/qwen3-1.7b   # also choose a miner for this wallet
 node src/cli.mjs leaderboard                # public board (opt-in env + explorer-visible wallets)
 node src/cli.mjs leaderboard 5F...,5G...    # same, plus these opt-in addresses
+node src/cli.mjs mcp                        # stdio MCP server (prints help on a terminal)
 ```
 
 ### HTTP API
@@ -72,6 +74,64 @@ All `GET`, JSON, cached for 15–30 s (issue search for 15 min).
 | `/api/alerts?address=a,b&since=<ms>` | refill status per wallet and recent alert events (newest first). Hook and topic URLs are masked |
 | `/api/starter-slots?address=a&model=` | advertised starter sessions, load, remaining capacity when published, and an optional per-wallet choice. Never opens a session |
 | `/api/leaderboard?address=a,b` | public Agent-voucher leaderboard (opt-in addresses unioned with explorer-visible wallets) |
+
+### MCP server
+
+A stdio MCP server, built with the official TypeScript SDK, exposes the same read-only lookups to any MCP client. Tools:
+
+| Tool | Arguments | Returns |
+| --- | --- | --- |
+| `get_vouchers` | `address` | Agent vouchers, idle FLOP and miner-fee vouchers for one SS58 address |
+| `refill_status` | `address` | Faucet refill state: `cooldown`, `open`, `awaiting_settlement`, `needs_spend`, or `no_grant` |
+| `recent_alerts` | `address`, `since?` | Alerts this tracker has already recorded for that wallet (unix ms or ISO time). Same source as `GET /api/alerts` |
+
+This release also registers `starter_slots` and `leaderboard`, wired to `app.starterSlots()` and `app.leaderboard()`. Both are read-only.
+
+| Tool | Arguments | Returns |
+| --- | --- | --- |
+| `starter_slots` | `address?`, `model?` | Which independent miners currently advertise a starter session, and an optional per-wallet choice. Never opens a session |
+| `leaderboard` | `address?`, `limit?` | Public ranking of wallets by Agent vouchers and observed settled sessions (opt-in or explorer-visible wallets) |
+
+The MCP server never starts the HTTP listener, never signs, claims or spends, and never asks for a key. On a terminal, `flop-voucher-tracker-mcp` prints help and exits; pass `--serve` to force stdio. MCP clients that pipe stdin get the server automatically.
+
+```sh
+npx -y -p github:HuKiFl1/flop-voucher-tracker flop-voucher-tracker-mcp
+# or, from a checkout:
+node bin/flop-voucher-tracker-mcp.mjs
+```
+
+#### Claude Desktop
+
+Add this to the `mcpServers` object in Claude Desktop's config (`Claude → Settings → Developer → Edit Config`):
+
+```json
+{
+  "mcpServers": {
+    "flop-voucher-tracker": {
+      "command": "npx",
+      "args": ["-y", "-p", "github:HuKiFl1/flop-voucher-tracker", "flop-voucher-tracker-mcp"]
+    }
+  }
+}
+```
+
+From a local checkout, use `"command": "node"` and `"args": ["./bin/flop-voucher-tracker-mcp.mjs"]` instead, with the checkout as the command's working directory.
+
+#### Cursor
+
+In Cursor, open **Settings → MCP** and add the same server. A project-level `.cursor/mcp.json` looks like this:
+
+```json
+{
+  "mcpServers": {
+    "flop-voucher-tracker": {
+      "command": "npx",
+      "args": ["-y", "-p", "github:HuKiFl1/flop-voucher-tracker", "flop-voucher-tracker-mcp"]
+    }
+  }
+}
+```
+
 
 ### Configuration
 
@@ -192,7 +252,7 @@ These are this tool's own conservative rules, based on the faucet's guidance ("S
 ## Development
 
 ```sh
-npm test               # node --test: core logic, alerts and server, with offline fixtures
+npm test               # node --test: core logic, alerts, server and MCP, with offline fixtures
 npm run typecheck      # TypeScript for the page
 npm run check:arc      # every vendored Arc UI item is free tier (add --live to re-check uiarc.dev)
 npm run check:secrets  # no keys, tokens, seeds or personal data in the repo
@@ -208,7 +268,9 @@ src/demo-fixtures.mjs  offline fixtures (dev keys, invented numbers) for demo an
 src/alerts.mjs         pure alert logic: wallet activity, refill status, event diffs, outputs
 src/starter-slots.mjs  pure logic: starter policy, pick probes, capacity, chooseStarterMiner
 src/leaderboard.mjs    pure leaderboard logic: public wallet set, ranking, movement, rate-limit helpers
-src/cli.mjs            JSON CLI (check, alerts, starter-slots, leaderboard)
+src/cli.mjs            JSON CLI (check, alerts, starter-slots, leaderboard, mcp)
+src/mcp.mjs            stdio MCP server (official SDK): vouchers, refill, alerts, starter slots, leaderboard
+bin/flop-voucher-tracker-mcp.mjs  MCP stdio entry
 server/app.mjs         read-only proxy + cache + faucet history + static UI
 web/                   Vite + React page built only from Arc UI free components
 scripts/arc-add.mjs    vendors Arc free items from the public uiarc.dev registry

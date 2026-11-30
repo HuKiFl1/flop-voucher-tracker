@@ -1,7 +1,7 @@
 {
   "name": "flop-voucher-tracker",
   "version": "0.3.0",
-  "description": "Read-only tracker for FLOP Testnet Agent vouchers per wallet, a public voucher leaderboard, faucet health, stuck-claim reports, starter-session discovery, and nudges to spend idle grants on independent miners.",
+  "description": "Read-only tracker for FLOP Testnet Agent vouchers per wallet, a public voucher leaderboard, faucet health, stuck-claim reports, starter-session discovery, and nudges to spend idle grants on independent miners. Includes a keyless stdio MCP server.",
   "license": "MIT",
   "author": "HuKiFl1",
   "type": "module",
@@ -12,13 +12,15 @@
     "faucet",
     "inference",
     "agents",
-    "arc-ui"
+    "arc-ui",
+    "mcp"
   ],
   "engines": {
     "node": ">=22"
   },
   "bin": {
-    "flop-voucher-tracker": "src/cli.mjs"
+    "flop-voucher-tracker": "src/cli.mjs",
+    "flop-voucher-tracker-mcp": "bin/flop-voucher-tracker-mcp.mjs"
   },
   "scripts": {
     "dev": "vite --config web/vite.config.ts",
@@ -28,6 +30,7 @@
     "demo": "DEMO=1 node server/index.mjs",
     "check": "node src/cli.mjs check",
     "alerts": "node src/cli.mjs alerts",
+    "mcp": "node bin/flop-voucher-tracker-mcp.mjs",
     "test": "node --test test/*.test.mjs",
     "check:secrets": "node scripts/check-secrets.mjs",
     "check:arc": "node scripts/check-arc.mjs",
@@ -50,5 +53,9 @@
     "react-dom": "^19.3.1",
     "typescript": "^5.9.3",
     "vite": "^8.4.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.0.0"
   }
 }
