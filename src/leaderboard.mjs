@@ -182,8 +182,10 @@ export function rankRows({ accounts = [], stats = new Map(), prev = null, networ
     const prior = baseline?.[a.address] ?? null;
     const currentSnap = prev?.current?.[a.address] ?? prior;
     const settledSessions = observedSettlements(currentSnap, a.agentVouchers);
+    const referralsSettled = num(st.referralsSettled, num(currentSnap?.referralsSettled, 0));
     const agentVouchersDelta = prior ? num(a.agentVouchers) - num(prior.agentVouchers) : 0;
     const settledSessionsDelta = prior ? settledSessions - num(prior.settledSessions) : 0;
+    const referralsSettledDelta = prior ? referralsSettled - num(prior.referralsSettled) : 0;
     let movement = "new";
     if (prior) {
       if (agentVouchersDelta > EPS) movement = "up";
@@ -200,6 +202,8 @@ export function rankRows({ accounts = [], stats = new Map(), prev = null, networ
       freeFlop: num(a.freeFlop),
       settledSessions,
       settledSessionsDelta,
+      referralsSettled,
+      referralsSettledDelta,
       openSessions: num(st.openSessions),
       lastActivityAt: st.lastActivityAt ?? null,
       sources: [...(st.sources ?? [])],
@@ -233,6 +237,7 @@ export function nextSnapshot(rows, { now, prev = null, windowMs = MOVEMENT_WINDO
     rank: r.rank,
     agentVouchers: r.agentVouchers,
     settledSessions: r.settledSessions,
+    referralsSettled: r.referralsSettled ?? 0,
   }]));
   const baselineIsFresh = prev?.baselineAt && now - prev.baselineAt < windowMs && prev.baseline;
   return {
@@ -271,5 +276,6 @@ export const DATA_LIMITS = [
   "The Testnet explorer has no voucher or settled-session index. /api/sessions lists current channels; /api/transactions is a recent window and may return 503 on large pages.",
   "computeChannel.settle is sent by the miner and does not name the paying agent in its params, so lifetime settled-session totals are not available from the public feed.",
   "Settled sessions on this board are events this tracker has observed (Agent voucher increases between snapshots), not a complete lifetime count.",
+  "Referrals settled are first sessions this tracker has attributed to a sponsor from public transfers (and optional claim records), not a complete lifetime count. See src/referrals.mjs.",
   "Wallets appear only if they are opted in (address query or LEADERBOARD_ADDRESSES) or already visible on the public explorer (session owners and agents that opened a channel in the fetched window).",
 ];

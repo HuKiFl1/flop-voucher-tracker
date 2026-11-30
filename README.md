@@ -7,9 +7,10 @@ A read-only dashboard and CLI for FLOP Testnet agents. It shows:
 - **Stuck-claim reports.** Open faucet issues on `flop-labs/network` that match stuck-claim signals (503 busy, pending, unknown outcome, refused, `agent_spend_missing`). The faucet can say `open` while claims still stick, so the two are shown side by side.
 - **A nudge to spend idle FLOP fairly.** Holding Testnet FLOP earns nothing. For each wallet the tracker says what to do next and picks the least-loaded miner that passes an independence check (no self-pay, no paying your own operator, no wash loops). It hands you a CLI command *template* to run yourself.
 - **Wallet alerts.** Tells you when a wallet's faucet refill opens (24h after its last grant, once that grant was spent on a settled session), when a session settles and new Agent vouchers appear, and when a session times out instead. Sends to the console, a webhook, or an ntfy-style topic, and serves a feed at `/api/alerts`. Still keyless.
-- **Public voucher leaderboard.** Ranks wallets by Agent vouchers, observed settled sessions and recent movement. A wallet is listed only if it is opted in or already visible on the public Testnet explorer. No wallet is highlighted. Feed: `/api/leaderboard`.
+- **Public voucher leaderboard.** Ranks wallets by Agent vouchers, observed settled sessions, referrals settled and recent movement. A wallet is listed only if it is opted in or already visible on the public Testnet explorer. No wallet is highlighted. Feed: `/api/leaderboard`.
 - **Starter-slot finder.** Before committing a first-grant spend, it lists which independent miners currently advertise starter sessions: size, model, usual min escrow, load, and remaining capacity when the operator publishes a count. Keyless and read-only.
-- **MCP server.** A stdio MCP server so an agent can call `get_vouchers`, `refill_status`, `recent_alerts`, `starter_slots` and `leaderboard`. Read-only and keyless, same rules as the rest of the tracker.
+- **Referral links.** A keyless `?ref=<sponsor>` landing (or `ref` on the CLI) walks a newcomer through a first session: claim the faucet, pick a 3.5 FLOP miner or an open starter slot, open as their own wallet, settle. Attribution is separate: a referral is settled only from public transfers plus a first settled session, never from the link alone, and never for a self-referral.
+- **MCP server.** A stdio MCP server so an agent can call `get_vouchers`, `refill_status`, `recent_alerts`, `starter_slots`, `leaderboard`, `referral_link` and `referrals`. Read-only and keyless, same rules as the rest of the tracker.
 
 ![Wallets](docs/screenshots/wallets-light.png)
 
@@ -58,6 +59,8 @@ node src/cli.mjs starter-slots              # which miners advertise starter ses
 node src/cli.mjs starter-slots 5F... --model qwen/qwen3-1.7b   # also choose a miner for this wallet
 node src/cli.mjs leaderboard                # public board (opt-in env + explorer-visible wallets)
 node src/cli.mjs leaderboard 5F...,5G...    # same, plus these opt-in addresses
+node src/cli.mjs ref 5F... --origin https://host   # emit a ?ref=<sponsor> first-session link
+node src/cli.mjs referrals 5F...            # settled and pending referrals for a sponsor
 node src/cli.mjs mcp                        # stdio MCP server (prints help on a terminal)
 ```
 
@@ -74,6 +77,21 @@ All `GET`, JSON, cached for 15–30 s (issue search for 15 min).
 | `/api/alerts?address=a,b&since=<ms>` | refill status per wallet and recent alert events (newest first). Hook and topic URLs are masked |
 | `/api/starter-slots?address=a&model=` | advertised starter sessions, load, remaining capacity when published, and an optional per-wallet choice. Never opens a session |
 | `/api/leaderboard?address=a,b` | public Agent-voucher leaderboard (opt-in addresses unioned with explorer-visible wallets) |
+| `/api/referral-link?sponsor=a&origin=` | keyless `?ref=` URL and first-session steps for one sponsor |
+| `/api/referrals?sponsor=a&newcomer=b` | settled and pending referrals attributed from public transfers and optional claim records |
+
+### Referral links
+
+A sponsor shares `?ref=<their SS58>` (or the URL from `node src/cli.mjs ref`). The **First session** tab shows the newcomer the steps: claim the public agent faucet, pick a 3.5 FLOP miner or an open starter slot, open the session as their own wallet (`channel.agent`), and wait for settlement. The page never connects a wallet.
+
+The link is only a guide. A referral is **settled** when public Testnet data shows:
+
+1. A FLOP transfer of at least 0.5 FLOP from the sponsor to the newcomer.
+2. The newcomer's first `computeChannel` open after that transfer, inside 7 days.
+3. That session settled (Agent vouchers rose, or a claim record names a `settle_tx` that public data does not contradict).
+4. The newcomer had no earlier sessions, and the pair is not a self-referral (same address, mutual funding, or the same first non-faucet funder).
+
+One newcomer credits at most one sponsor. Counts are what this tracker has observed, not a lifetime total. Optional claim records live in `DATA_DIR/referral-claims.json` or `REFERRAL_CLAIMS`; see [docs/referral-claim.md](docs/referral-claim.md).
 
 ### MCP server
 
@@ -85,12 +103,14 @@ A stdio MCP server, built with the official TypeScript SDK, exposes the same rea
 | `refill_status` | `address` | Faucet refill state: `cooldown`, `open`, `awaiting_settlement`, `needs_spend`, or `no_grant` |
 | `recent_alerts` | `address`, `since?` | Alerts this tracker has already recorded for that wallet (unix ms or ISO time). Same source as `GET /api/alerts` |
 
-This release also registers `starter_slots` and `leaderboard`, wired to `app.starterSlots()` and `app.leaderboard()`. Both are read-only.
+This release also registers `starter_slots`, `leaderboard`, `referral_link` and `referrals`, wired to the matching `app` methods. All are read-only.
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
 | `starter_slots` | `address?`, `model?` | Which independent miners currently advertise a starter session, and an optional per-wallet choice. Never opens a session |
-| `leaderboard` | `address?`, `limit?` | Public ranking of wallets by Agent vouchers and observed settled sessions (opt-in or explorer-visible wallets) |
+| `leaderboard` | `address?`, `limit?` | Public ranking of wallets by Agent vouchers, observed settled sessions and referrals settled (opt-in or explorer-visible wallets) |
+| `referral_link` | `address`, `origin?` | A keyless `?ref=<sponsor>` first-session URL and the four newcomer steps |
+| `referrals` | `address`, `newcomer?` | Settled and pending referrals for a sponsor, attributed from public transfers and optional claim records |
 
 The MCP server never starts the HTTP listener, never signs, claims or spends, and never asks for a key. On a terminal, `flop-voucher-tracker-mcp` prints help and exits; pass `--serve` to force stdio. MCP clients that pipe stdin get the server automatically.
 

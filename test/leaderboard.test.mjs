@@ -185,3 +185,19 @@ test("DATA_LIMITS explain why this is not a complete holder list", () => {
   assert.ok(DATA_LIMITS.some((s) => /opted in|opt-in/i.test(s)));
   assert.equal(VOUCHER_BATCH, 50);
 });
+
+test("rankRows carries a referralsSettled column and delta from the snapshot", () => {
+  const stats = new Map([[DEV.alice, { sources: ["opt_in"], referralsSettled: 2 }]]);
+  const first = rankRows({ accounts: [{ address: DEV.alice, agentVouchers: 38 }], stats, now: 1 });
+  assert.equal(first[0].referralsSettled, 2);
+  assert.equal(first[0].referralsSettledDelta, 0);
+  const snap = nextSnapshot(first, { now: 1 });
+  const later = rankRows({
+    accounts: [{ address: DEV.alice, agentVouchers: 38 }],
+    stats: new Map([[DEV.alice, { sources: ["opt_in"], referralsSettled: 3 }]]),
+    prev: snap,
+    now: 2,
+  });
+  assert.equal(later[0].referralsSettled, 3);
+  assert.equal(later[0].referralsSettledDelta, 1);
+});

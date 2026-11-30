@@ -10,6 +10,9 @@ export const DEV = {
   ferdie: "5CiPPseXPECbkjWCa6MnjNokrgYjMqmKndv2rSnekmSK2DjL",
   /** Not a dev key: the SS58 form of a public key of 32 bytes of 0x07, made up for tests. */
   seven: "5CDvHBym6RLoxTdX9MS1acpaDbNxaFagqM5LpBiFGjWT6o1n",
+  /** Same construction, 32 bytes of 0x08 / 0x09: invented newcomers for referral fixtures. */
+  eight: "5CFEdGJJoSzzatSEsdvsQ1mgECHm3LAwxtuTfgXUXrJJZr1m",
+  nine: "5CGYyLcrWUfBDKExbvRjDQinEoCZWQmD6SjaXBLhny6A2wjE",
 };
 
 export const demoBalances = {
@@ -19,6 +22,8 @@ export const demoBalances = {
   [DEV.dave]: { freeFlop: 7.69, agentVouchers: 0, minerFeeVouchers: 89.24, minerBlockVouchers: 0 },
   [DEV.eve]: { freeFlop: 0.2, agentVouchers: 19.0, minerFeeVouchers: 0, minerBlockVouchers: 0 },
   [DEV.ferdie]: { freeFlop: 0, agentVouchers: 4.5, minerFeeVouchers: 0, minerBlockVouchers: 0 },
+  [DEV.eight]: { freeFlop: 0.2, agentVouchers: 3.5, minerFeeVouchers: 0, minerBlockVouchers: 0 },
+  [DEV.nine]: { freeFlop: 3.5, agentVouchers: 0, minerFeeVouchers: 0, minerBlockVouchers: 0 },
 };
 
 const miner = (name, addr, endpoint, model, extra = {}) => ({
@@ -115,16 +120,27 @@ export const DEMO_NOW = Date.parse("2026-11-30T22:00:00Z");
 const H = 3600e3;
 const tx = (section, method, sender, at, params = []) => ({ hash: `0x${(at % 1e12).toString(16).padStart(64, "0")}`, section, method, sender, params, success: true, events: [], timestamp: at });
 const grant = (to, at) => tx("utility", "batchAll", FAUCET_SIGNER, at, [[{ args: { dest: { Id: to }, value: "10,000,000,000,000,000,000" } }]]);
+const transfer = (from, to, at, flop) => tx("balances", "transferKeepAlive", from, at, [{ dest: { Id: to }, value: String(BigInt(Math.round(flop * 1e18))) }]);
 
 /** Explorer transactions per wallet (newest first), relative to `now`. */
 export function demoTxs(now = DEMO_NOW) {
   return {
-    // Alice: grant 30h ago, opened a session after it -> refill open once vouchers rose
-    [DEV.alice]: [tx("computeChannel", "forceOpen", DEV.alice, now - 20 * H), grant(DEV.alice, now - 30 * H)],
+    // Alice: grant 30h ago, opened a session after it -> refill open once vouchers rose.
+    // Also sponsored eight (settled) and nine (transfer only, session not opened yet).
+    [DEV.alice]: [
+      transfer(DEV.alice, DEV.nine, now - 3 * H, 3.5),
+      transfer(DEV.alice, DEV.eight, now - 10 * H, 3.5),
+      tx("computeChannel", "forceOpen", DEV.alice, now - 20 * H),
+      grant(DEV.alice, now - 30 * H),
+    ],
     // Bob: grant 26h ago, session timed out -> needs a paid session
     [DEV.bob]: [tx("computeChannel", "timeout", DEV.bob, now - 3 * H), tx("computeChannel", "forceOpen", DEV.bob, now - 4 * H), grant(DEV.bob, now - 26 * H)],
     // Charlie: grant 5h ago -> cooling down
     [DEV.charlie]: [grant(DEV.charlie, now - 5 * H)],
+    // Eight: first session after Alice's transfer, vouchers minted (see demoBalances).
+    [DEV.eight]: [tx("computeChannel", "forceOpen", DEV.eight, now - 8 * H), transfer(DEV.alice, DEV.eight, now - 10 * H, 3.5), grant(DEV.eight, now - 12 * H)],
+    // Nine: Alice funded a first session that has not opened yet.
+    [DEV.nine]: [transfer(DEV.alice, DEV.nine, now - 3 * H, 3.5), grant(DEV.nine, now - 4 * H)],
   };
 }
 

@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, createReadStream } from "node:fs";
 import { join, extname, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseAddressList } from "../src/ss58.mjs";
+import { parseAddressList, isSs58 } from "../src/ss58.mjs";
 import { walletActivity, snapshot, diffWallet, parseOutputs, describeOutputs, deliver } from "../src/alerts.mjs";
 import {
   normalizeVouchers, faucetStatus, pushHistory, stateChanges, uptimePct, stuckClaimReports,
@@ -20,6 +20,11 @@ import {
   parseMinerSource, derivePickUrl, extractStarterPolicy, normalizePick,
   buildStarterSlots, chooseStarterMiner, presentSlots,
 } from "../src/starter-slots.mjs";
+import {
+  buildReferralLink, firstSessionSteps, parseReferralClaims, attributeReferrals,
+  extractTransfers, diffReferralEvents, DATA_LIMITS as REFERRAL_LIMITS,
+  REFERRAL_WINDOW_MS, MIN_TRANSFER_FLOP, MAX_NEWCOMERS, CLAIM_SHAPE, DEFAULT_ORIGIN,
+} from "../src/referrals.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -50,6 +55,10 @@ export function defaultConfig(env = process.env) {
     leaderboardAddresses: env.LEADERBOARD_ADDRESSES ?? "",
     leaderboardMaxWallets: Number(env.LEADERBOARD_MAX_WALLETS ?? DEFAULT_MAX_WALLETS),
     leaderboardCacheMs: Number(env.LEADERBOARD_CACHE_MS ?? 60_000),
+    // Referrals: shareable ?ref= links and attribution from public transfers + optional claim files.
+    trackerOrigin: (env.TRACKER_ORIGIN ?? env.FLOP_TRACKER_ORIGIN ?? DEFAULT_ORIGIN).replace(/\/$/, ""),
+    referralWindowMs: Number(env.REFERRAL_WINDOW_MS ?? REFERRAL_WINDOW_MS),
+    referralClaimsPath: env.REFERRAL_CLAIMS ?? env.REFERRAL_CLAIMS_PATH ?? "",
   };
 }
 
@@ -263,6 +272,12 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     const addrs = merged.wallets.map((w) => w.address);
     const vouchers = addrs.length ? await vouchersFor(addrs) : { ok: true, accounts: [], warnings: [], network: null, head: null };
     const networkAgentTotal = net.ok ? net.agentVouchers : (vouchers.network?.agentTotal ?? 0);
+    const referralIndex = await referralsIndex([...optIn, ...parseAddressList(config.alertAddresses).valid]);
+    for (const [addr, counts] of Object.entries(referralIndex.bySponsor ?? {})) {
+      const st = stats.get(addr) ?? { address: addr, sources: [] };
+      st.referralsSettled = counts.referralsSettled;
+      stats.set(addr, st);
+    }
     const ranked = rankRows({ accounts: vouchers.accounts, stats, prev: leaderboardSnap, networkAgentTotal, now: t });
     const rows = ranked.map((r) => ({ ...r, explorer: `${config.explorerUrl}/account/${r.address}` }));
     leaderboardSnap = nextSnapshot(rows, { now: t, prev: leaderboardSnap });
@@ -314,8 +329,9 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
 
   /* ------------------------------ alerts ------------------------------ */
   const alertsFile = join(config.dataDir, "alerts.json");
-  let alertState = { wallets: {}, events: [] };
-  try { if (existsSync(alertsFile)) alertState = JSON.parse(readFileSync(alertsFile, "utf8")); } catch { alertState = { wallets: {}, events: [] }; }
+  let alertState = { wallets: {}, events: [], referrals: [] };
+  try { if (existsSync(alertsFile)) alertState = JSON.parse(readFileSync(alertsFile, "utf8")); } catch { alertState = { wallets: {}, events: [], referrals: [] }; }
+  if (!Array.isArray(alertState.referrals)) alertState.referrals = [];
   const MAX_EVENTS = 500;
 
   /** Per-wallet refill + activity view. Read-only; does not touch stored state. */
@@ -348,6 +364,15 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
       for (const e of diffWallet(prev, cur, { address: w.address, now: t })) if (!known.has(e.id)) { fresh.push(e); known.add(e.id); }
       alertState.wallets[w.address] = cur;
     }
+    const referralView = await referralsIndex(valid);
+    // First pass records a baseline only, same as the per-wallet snapshot.
+    if (alertState.referralsReady) {
+      for (const e of diffReferralEvents(alertState.referrals, referralView.pairs, { now: t })) {
+        if (!known.has(e.id)) { fresh.push(e); known.add(e.id); }
+      }
+    }
+    alertState.referrals = referralView.pairs;
+    alertState.referralsReady = true;
     for (const e of fresh) e.delivery = send ? await deliver(e, config.alertOutputs, { fetchImpl }) : [];
     alertState.events = [...alertState.events, ...fresh].slice(-MAX_EVENTS);
     try { mkdirSync(config.dataDir, { recursive: true }); writeFileSync(alertsFile, JSON.stringify(alertState)); } catch { /* read-only fs is fine */ }
@@ -475,6 +500,113 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     return body;
   }
 
+
+  /* ----------------------------- referrals ---------------------------- */
+  function loadClaims() {
+    const paths = [];
+    if (config.referralClaimsPath) paths.push(config.referralClaimsPath);
+    paths.push(join(config.dataDir, "referral-claims.json"));
+    const seen = new Set();
+    const all = [];
+    const invalid = [];
+    for (const f of paths) {
+      if (seen.has(f) || !existsSync(f)) continue;
+      seen.add(f);
+      try {
+        const parsed = parseReferralClaims(JSON.parse(readFileSync(f, "utf8")));
+        all.push(...parsed.claims);
+        invalid.push(...parsed.invalid);
+      } catch (e) {
+        invalid.push({ error: String(e?.message ?? e), path: f });
+      }
+    }
+    const uniq = [];
+    const keys = new Set();
+    for (const c of all) {
+      const k = `${c.sponsor}|${c.newcomer}|${c.channel_id}|${c.settle_tx}`;
+      if (keys.has(k)) continue;
+      keys.add(k);
+      uniq.push(c);
+    }
+    return { claims: uniq, invalid };
+  }
+
+  async function loadWallet(address, faucetSigner) {
+    const [tx, v] = await Promise.all([
+      txsRaw(address).catch(() => ({ ok: false, txs: [] })),
+      vouchersRaw(address).catch(() => ({ accounts: [] })),
+    ]);
+    const account = (v.accounts ?? []).find((a) => a.address === address) ?? {};
+    return { address, txs: tx.txs ?? [], agentVouchers: account.agentVouchers ?? 0, explorerOk: tx.ok !== false, faucetSigner };
+  }
+
+  /** Build an attribution index for seed addresses (sponsors) and anyone they funded. */
+  async function referralsIndex(seedAddresses = []) {
+    const t = now();
+    const loaded = loadClaims();
+    const raw = await faucetRaw("faucet").catch(() => ({ limits: null }));
+    const faucetSigner = raw.limits?.faucet?.signer ?? null;
+    const known = new Set();
+    for (const a of seedAddresses) if (a && isSs58(a)) known.add(a);
+    for (const c of loaded.claims) { known.add(c.sponsor); known.add(c.newcomer); }
+
+    const wallets = [];
+    for (const address of known) wallets.push(await loadWallet(address, faucetSigner));
+
+    const extra = [];
+    for (const w of wallets) {
+      const { outbound } = extractTransfers(w.txs, { address: w.address, faucetSigner });
+      for (const row of outbound) {
+        if (known.has(row.to)) continue;
+        if (extra.length >= MAX_NEWCOMERS) break;
+        known.add(row.to);
+        extra.push(row.to);
+      }
+    }
+    for (const address of extra) wallets.push(await loadWallet(address, faucetSigner));
+
+    const attributed = attributeReferrals({
+      wallets, claims: loaded.claims, faucetSigner, windowMs: config.referralWindowMs, now: t,
+    });
+    return { ...attributed, claims: { ...attributed.claims, invalid: loaded.invalid.length + attributed.claims.invalid }, loadedClaims: loaded };
+  }
+
+  async function referralLink(sponsor, { origin } = {}) {
+    return buildReferralLink({ origin: origin || config.trackerOrigin, sponsor });
+  }
+
+  async function referrals(addressParam = "", { newcomer = "", origin } = {}) {
+    const asked = parseAddressList(addressParam);
+    const newcomers = parseAddressList(newcomer);
+    const seed = [...asked.valid, ...newcomers.valid];
+    const index = await referralsIndex(seed);
+    let pairs = index.pairs;
+    if (asked.valid.length) pairs = pairs.filter((r) => asked.valid.includes(r.sponsor));
+    if (newcomers.valid.length) pairs = pairs.filter((r) => newcomers.valid.includes(r.newcomer));
+    const tick = now();
+    const body = {
+      generatedAt: new Date(tick).toISOString(),
+      demo: config.demo === true,
+      readOnly: true,
+      windowMs: config.referralWindowMs,
+      minTransferFlop: MIN_TRANSFER_FLOP,
+      origin: origin || config.trackerOrigin,
+      limits: REFERRAL_LIMITS,
+      claimShape: CLAIM_SHAPE,
+      claims: { loaded: index.loadedClaims.claims.length, invalid: index.loadedClaims.invalid.length },
+      addresses: { valid: asked.valid, invalid: asked.invalid, newcomers: { valid: newcomers.valid, invalid: newcomers.invalid } },
+      pairs,
+      bySponsor: Object.fromEntries(Object.entries(index.bySponsor).filter(([addr]) => !asked.valid.length || asked.valid.includes(addr))),
+    };
+    if (asked.valid.length === 1) {
+      const link = buildReferralLink({ origin: origin || config.trackerOrigin, sponsor: asked.valid[0] });
+      body.sponsor = asked.valid[0];
+      body.link = link.ok ? link.link : null;
+      body.steps = firstSessionSteps({ sponsor: asked.valid[0] });
+    }
+    return body;
+  }
+
   const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2", ".json": "application/json", ".ico": "image/x-icon" };
 
   function send(res, code, body, type = "application/json") {
@@ -496,6 +628,17 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
         return send(res, 200, await starterSlots(url.searchParams.get("address") ?? "", {
           model: url.searchParams.get("model") || null,
           own: url.searchParams.get("own") !== "0",
+        }));
+      }
+      if (url.pathname === "/api/referral-link") {
+        return send(res, 200, await referralLink(url.searchParams.get("sponsor") ?? url.searchParams.get("address") ?? "", {
+          origin: url.searchParams.get("origin") || undefined,
+        }));
+      }
+      if (url.pathname === "/api/referrals") {
+        return send(res, 200, await referrals(url.searchParams.get("sponsor") ?? url.searchParams.get("address") ?? "", {
+          newcomer: url.searchParams.get("newcomer") ?? "",
+          origin: url.searchParams.get("origin") || undefined,
         }));
       }
       if (url.pathname === "/api/health") return send(res, 200, { ok: true, samples: history.length });
@@ -521,6 +664,8 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     server,
     overview,
     starterSlots,
+    referralLink,
+    referrals,
     probe,
     checkAlerts,
     alertsFeed,

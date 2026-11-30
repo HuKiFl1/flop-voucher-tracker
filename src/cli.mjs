@@ -6,6 +6,8 @@
 // flop-voucher-tracker starter-slots [ss58,...]  — which miners advertise starter sessions right now.
 // flop-voucher-tracker leaderboard   [ss58,...]  — public Agent-voucher leaderboard (opt-in addresses
 //   plus wallets already visible on the explorer). Addresses are optional.
+// flop-voucher-tracker ref           <ss58>      — emit a ?ref=<sponsor> first-session link (no network).
+// flop-voucher-tracker referrals     <ss58>      — settled and pending referrals for a sponsor.
 // flop-voucher-tracker mcp [--serve]             — stdio MCP server (read-only, keyless).
 // Read-only and keyless: never opens a session or spends FLOP.
 import { createApp, defaultConfig } from "../server/app.mjs";
@@ -13,8 +15,23 @@ import { parseOutputs } from "./alerts.mjs";
 
 const [cmd, ...rest] = process.argv.slice(2);
 const usage = () => {
-  console.log("usage:\n  flop-voucher-tracker check <ss58>[,<ss58>...] [--others]\n  flop-voucher-tracker alerts <ss58>[,<ss58>...]\n  flop-voucher-tracker starter-slots [ss58][,<ss58>...] [--model <slug>] [--others]\n  flop-voucher-tracker leaderboard [ss58][,<ss58>...]\n  flop-voucher-tracker mcp [--serve]\n\n  --others  treat the addresses as not yours (skip the self-pay check between them)\n  ALERT_OUTPUTS=console,webhook=https://...,ntfy=https://ntfy.sh/<topic>\n  LEADERBOARD_ADDRESSES  optional extra opt-in list for the leaderboard\n  mcp       stdio MCP server (read-only). Prints help on a terminal; pass --serve to force stdio.");
-};
+  console.log([
+    "usage:",
+    "  flop-voucher-tracker check <ss58>[,<ss58>...] [--others]",
+    "  flop-voucher-tracker alerts <ss58>[,<ss58>...]",
+    "  flop-voucher-tracker starter-slots [ss58][,<ss58>...] [--model <slug>] [--others]",
+    "  flop-voucher-tracker leaderboard [ss58][,<ss58>...]",
+    "  flop-voucher-tracker ref <ss58> [--origin <url>]",
+    "  flop-voucher-tracker referrals <ss58> [--newcomer <ss58>]",
+    "  flop-voucher-tracker mcp [--serve]",
+    "",
+    "  --others  treat the addresses as not yours (skip the self-pay check between them)",
+    "  ALERT_OUTPUTS=console,webhook=https://...,ntfy=https://ntfy.sh/<topic>",
+    "  LEADERBOARD_ADDRESSES  optional extra opt-in list for the leaderboard",
+    "  TRACKER_ORIGIN         public origin used by `ref` (default http://127.0.0.1:8787)",
+    "  mcp       stdio MCP server (read-only). Prints help on a terminal; pass --serve to force stdio.",
+  ].join("\n"));
+}
 if (!cmd || cmd === "-h" || cmd === "--help") { usage(); process.exit(cmd ? 0 : 2); }
 
 if (cmd === "mcp") {
@@ -24,7 +41,7 @@ if (cmd === "mcp") {
   // Stdio serve must keep this process alive; exiting here would close the server.
   if (out.mode !== "serve") process.exit(0);
 } else {
-  const KNOWN = new Set(["alerts", "check", "starter-slots", "slots", "leaderboard"]);
+  const KNOWN = new Set(["alerts", "check", "starter-slots", "slots", "leaderboard", "ref", "referrals"]);
   const sub = KNOWN.has(cmd) ? (cmd === "slots" ? "starter-slots" : cmd) : "check";
   const args = sub === cmd || cmd === "slots" ? rest : [cmd, ...rest];
 
@@ -32,11 +49,34 @@ if (cmd === "mcp") {
     const i = args.indexOf(name);
     return i >= 0 ? args[i + 1] : null;
   }
-  const addresses = args.filter((a) => !a.startsWith("--") && a !== flag("--model")).join(",");
-  if ((sub === "check" || sub === "alerts") && !addresses) { usage(); process.exit(2); }
+  const addresses = args.filter((a) => !a.startsWith("--") && a !== flag("--model") && a !== flag("--origin") && a !== flag("--newcomer")).join(",");
+  if ((sub === "check" || sub === "alerts" || sub === "ref" || sub === "referrals") && !addresses) { usage(); process.exit(2); }
 
   const base = defaultConfig();
-  if (sub === "leaderboard") {
+  if (sub === "ref") {
+    const { buildReferralLink } = await import("./referrals.mjs");
+    const origin = flag("--origin") ?? base.trackerOrigin;
+    const out = buildReferralLink({ origin, sponsor: addresses.split(",")[0] });
+    console.log(JSON.stringify(out, null, 2));
+    process.exit(out.ok ? 0 : 2);
+  } else if (sub === "referrals") {
+    const app = createApp({ ...base, pollMs: 0 });
+    const body = await app.referrals(addresses, { newcomer: flag("--newcomer") ?? "" });
+    console.log(JSON.stringify({
+      readOnly: body.readOnly,
+      sponsor: body.sponsor ?? null,
+      link: body.link ?? null,
+      windowMs: body.windowMs,
+      minTransferFlop: body.minTransferFlop,
+      claims: body.claims,
+      bySponsor: body.bySponsor,
+      pairs: body.pairs.map((r) => ({
+        sponsor: r.sponsor, newcomer: r.newcomer, state: r.state, reason: r.reason,
+        source: r.source, channel_id: r.channel_id ?? null, settle_tx: r.settle_tx ?? null,
+        transfer: r.transfer ? { at: r.transfer.at, hash: r.transfer.hash, amountFlop: r.transfer.amountFlop } : null,
+      })),
+    }, null, 2));
+  } else if (sub === "leaderboard") {
     const app = createApp({ ...base, pollMs: 0 });
     const board = await app.leaderboard(addresses);
     console.log(JSON.stringify({
@@ -47,7 +87,8 @@ if (cmd === "mcp") {
       rows: board.rows.map((r) => ({
         rank: r.rank, rankDelta: r.rankDelta, address: r.address, agentVouchers: r.agentVouchers,
         agentVouchersDelta: r.agentVouchersDelta, settledSessions: r.settledSessions,
-        settledSessionsDelta: r.settledSessionsDelta, openSessions: r.openSessions,
+        settledSessionsDelta: r.settledSessionsDelta, referralsSettled: r.referralsSettled,
+        referralsSettledDelta: r.referralsSettledDelta, openSessions: r.openSessions,
         movement: r.movement, sources: r.sources, lastActivityAt: r.lastActivityAt,
       })),
     }, null, 2));

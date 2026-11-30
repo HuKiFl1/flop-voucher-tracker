@@ -224,3 +224,81 @@ test("http: GET /api/starter-slots is read-only", async () => {
     assert.equal((await fetch(`${base}/api/starter-slots`, { method: "POST" })).status, 405);
   });
 });
+
+test("referrals: Alice's demo transfer to eight is settled, nine is still pending", async () => {
+  const { app } = setup();
+  const body = await app.referrals(DEV.alice);
+  assert.equal(body.readOnly, true);
+  assert.equal(body.sponsor, DEV.alice);
+  assert.match(body.link, new RegExp(`[?&]ref=${DEV.alice}`));
+  assert.equal(body.steps.length, 4);
+  assert.equal(body.bySponsor[DEV.alice].referralsSettled, 1);
+  const eight = body.pairs.find((r) => r.newcomer === DEV.eight);
+  const nine = body.pairs.find((r) => r.newcomer === DEV.nine);
+  assert.equal(eight.state, "settled");
+  assert.equal(eight.source, "observed");
+  assert.equal(nine.state, "pending");
+  assert.equal(nine.reason, "awaiting_first_session");
+});
+
+test("referral-link: keyless URL, no network, rejects a bad address", async () => {
+  const { app, calls } = setup();
+  const ok = await app.referralLink(DEV.alice, { origin: "https://tracker.example" });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.link, `https://tracker.example/?ref=${DEV.alice}&tab=first-session`);
+  assert.equal(ok.readOnly, true);
+  const bad = await app.referralLink("bogus");
+  assert.equal(bad.ok, false);
+  assert.equal(calls.length, 0, "building a link must not touch the network");
+});
+
+test("leaderboard: referrals settled column for a sponsor, no favourite flag", async () => {
+  const { app } = setup();
+  const board = await app.leaderboard(DEV.alice);
+  const alice = board.rows.find((r) => r.address === DEV.alice);
+  assert.equal(alice.referralsSettled, 1);
+  assert.equal(alice.referralsSettledDelta, 0);
+  assert.ok(board.limits.notes.some((n) => /Referrals settled/.test(n)));
+  assert.ok(!board.rows.some((r) => "highlight" in r || "isOurs" in r || "featured" in r));
+});
+
+test("alerts: a newly settled referral fires once after the baseline pass", async () => {
+  const state = { balances: structuredClone((await import("../src/demo-fixtures.mjs")).demoBalances), txs: (await import("../src/demo-fixtures.mjs")).demoTxs(Date.parse("2026-11-30T22:00:00Z")) };
+  // Start with nine still pending (as in the demo fixtures), then settle it on the second pass.
+  const now = { t: Date.parse("2026-11-30T22:00:00Z") };
+  const { app } = setup(state, { now: () => now.t });
+  const first = await app.checkAlerts(DEV.alice, { send: false });
+  assert.ok(!first.some((e) => e.type === "referral_settled"));
+  const H = 3600e3;
+  const nine = DEV.nine;
+  const alice = DEV.alice;
+  const transfer = state.txs[nine][0];
+  state.txs[nine] = [
+    { hash: "0xopen9", section: "computeChannel", method: "forceOpen", sender: nine, params: [], success: true, timestamp: now.t + H },
+    transfer,
+  ];
+  state.balances[nine] = { freeFlop: 0.2, agentVouchers: 3.5, minerFeeVouchers: 0, minerBlockVouchers: 0 };
+  now.t += 2 * H;
+  const second = await app.checkAlerts(DEV.alice, { send: false });
+  const ev = second.filter((e) => e.type === "referral_settled");
+  assert.equal(ev.length, 1);
+  assert.equal(ev[0].address, alice);
+  assert.equal(ev[0].newcomer, nine);
+  const third = await app.checkAlerts(DEV.alice, { send: false });
+  assert.ok(!third.some((e) => e.type === "referral_settled"));
+});
+
+test("http: GET /api/referral-link and /api/referrals are read-only", async () => {
+  const { app } = setup();
+  await withServer(app, async (base) => {
+    const link = await (await fetch(`${base}/api/referral-link?sponsor=${DEV.alice}&origin=https://tracker.example`)).json();
+    assert.equal(link.ok, true);
+    assert.match(link.link, /ref=/);
+    const refs = await (await fetch(`${base}/api/referrals?sponsor=${DEV.alice}`)).json();
+    assert.equal(refs.readOnly, true);
+    assert.equal(refs.bySponsor[DEV.alice].referralsSettled, 1);
+    assert.equal((await fetch(`${base}/api/referrals`, { method: "POST" })).status, 405);
+    assert.equal((await fetch(`${base}/api/referral-link`, { method: "POST" })).status, 405);
+    assert.equal((await fetch(`${base}/api/referral-link`)).status, 200); // still 200, body.ok false
+  });
+});

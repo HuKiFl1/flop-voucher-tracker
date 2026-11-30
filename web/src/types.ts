@@ -32,7 +32,8 @@ export interface LeaderboardRow {
   rank: number; rankDelta: number | null; address: string; explorer: string;
   agentVouchers: number; agentVouchersDelta: number; agentSharePct: number;
   minerFeeVouchers: number; freeFlop: number;
-  settledSessions: number; settledSessionsDelta: number; openSessions: number;
+  settledSessions: number; settledSessionsDelta: number;
+  referralsSettled: number; referralsSettledDelta: number; openSessions: number;
   lastActivityAt: number | null; sources: string[]; movement: "up" | "down" | "steady" | "new";
 }
 export interface LeaderboardFeed {
@@ -96,3 +97,19 @@ export interface StarterSlotsFeed {
   accounts: { address: string; freeFlop: number; agentVouchers: number; choice: StarterChoice }[];
 }
 
+
+export interface ReferralStep { n: number; title: string; body: string }
+export interface ReferralPair {
+  sponsor: string; newcomer: string; state: string; reason: string | null; source: string | null;
+  selfReferral?: boolean; channel_id?: string | null; settle_tx?: string | null;
+  transfer?: { at: number; hash: string | null; from: string; to: string; amountFlop: number | null } | null;
+}
+export interface ReferralLink { ok: boolean; error?: string; sponsor: string | null; link?: string; origin?: string; steps?: ReferralStep[]; readOnly?: boolean }
+export interface ReferralsFeed {
+  generatedAt: string; demo: boolean; readOnly: boolean; windowMs: number; minTransferFlop: number;
+  origin: string; limits: string[]; claimShape: Record<string, string>;
+  claims: { loaded: number; invalid: number };
+  sponsor?: string; link?: string | null; steps?: ReferralStep[];
+  pairs: ReferralPair[];
+  bySponsor: Record<string, { address: string; referralsSettled: number; pending: number; rejected: number; claimedUnverified: number; newcomers: string[] }>;
+}

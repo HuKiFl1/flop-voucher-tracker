@@ -2,9 +2,9 @@
 // Read-only and keyless: the tools only read public voucher, faucet and explorer
 // data. They never sign, claim, spend or handle a key.
 //
-// Optional tools `starter_slots` and `leaderboard` are registered when the
-// matching module is present and the app exposes starterSlots() / leaderboard().
-// In 0.3.0 both modules ship, so both tools register.
+// Optional tools `starter_slots`, `leaderboard`, `referral_link` and `referrals`
+// are registered when the matching module is present and the app exposes the
+// corresponding methods. In 0.4.0 all four modules ship, so those tools register.
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -92,6 +92,34 @@ export const OPTIONAL_MODULES = {
       },
     },
   },
+  referral_link: {
+    files: ["referrals.mjs", "referrals/index.mjs"],
+    exports: [],
+    markers: ["buildReferralLink", "attributeReferral", "parseReferralClaim", "attributeReferrals"],
+    tool: {
+      name: "referral_link",
+      title: "Referral link",
+      description: "Build a keyless ?ref=<sponsor> first-session link and the step-by-step a newcomer should follow (claim faucet, pick a 3.5 FLOP miner or starter slot, open as their own wallet, settle). Read-only; never signs, claims or spends.",
+      inputSchema: {
+        address: z.string().describe("SS58 sponsor wallet"),
+        origin: z.string().optional().describe("Public origin of this tracker, for example http://127.0.0.1:8787"),
+      },
+    },
+  },
+  referrals: {
+    files: ["referrals.mjs", "referrals/index.mjs"],
+    exports: [],
+    markers: ["buildReferralLink", "attributeReferral", "parseReferralClaim", "attributeReferrals"],
+    tool: {
+      name: "referrals",
+      title: "Referrals",
+      description: "Settled and pending referrals for a sponsor, attributed from public Testnet transfers and optional claim records. Self-referrals and prior sessions count for nothing. Read-only.",
+      inputSchema: {
+        address: z.string().describe("SS58 sponsor wallet"),
+        newcomer: z.string().optional().describe("Optional SS58 newcomer to inspect one pair"),
+      },
+    },
+  },
 };
 
 function isMissingModule(e) {
@@ -122,7 +150,7 @@ export async function detectOptionalModules({ baseUrl = new URL("./", import.met
         present,
         id,
         error: present
-          ? `module present; the MCP tool waits for app.${key === "starter_slots" ? "starterSlots" : "leaderboard"}() (from the matching branch) or one of: ${spec.exports.join(", ")}`
+          ? `module present; the MCP tool waits for app.${({ starter_slots: "starterSlots", leaderboard: "leaderboard", referral_link: "referralLink", referrals: "referrals" })[key] ?? key}() (from the matching branch) or one of: ${spec.exports.join(", ")}`
           : `no expected export (${spec.exports.join(", ")})`,
       };
     }
@@ -222,8 +250,8 @@ function clipLeaderboard(board, limit) {
 }
 
 /**
- * createApp exposes starterSlots() / leaderboard() in this release, and those
- * methods are the preferred call targets for the optional tools.
+ * createApp exposes starterSlots(), leaderboard(), referralLink() and referrals()
+ * in this release, and those methods are the preferred call targets for the optional tools.
  */
 export function bindAppOptional(app) {
   const out = {};
@@ -239,6 +267,20 @@ export function bindAppOptional(app) {
       available: true,
       via: "app",
       fn: async ({ args = {} }) => clipLeaderboard(await app.leaderboard(args.address ?? args.addresses ?? ""), args.limit),
+    };
+  }
+  if (typeof app?.referralLink === "function") {
+    out.referral_link = {
+      available: true,
+      via: "app",
+      fn: ({ args = {} }) => app.referralLink(args.address ?? args.sponsor ?? "", { origin: args.origin }),
+    };
+  }
+  if (typeof app?.referrals === "function") {
+    out.referrals = {
+      available: true,
+      via: "app",
+      fn: ({ args = {} }) => app.referrals(args.address ?? args.sponsor ?? "", { newcomer: args.newcomer ?? "" }),
     };
   }
   return out;
@@ -272,7 +314,7 @@ export async function createTrackerMcpServer({ app, config, fetchImpl, now, opti
   const resolved = app ?? createApp(cfg, { fetchImpl, now });
   const detected = optional ?? await detectOptionalModules({ baseUrl, load });
   // Prefer a callable detected/optional entry (tests and high-level module
-  // exports). Otherwise use app.starterSlots() / app.leaderboard() when present.
+  // exports). Otherwise use the matching app.* methods when present.
   const bound = bindAppOptional(resolved);
   const modules = {};
   for (const key of Object.keys(OPTIONAL_MODULES)) {
@@ -317,6 +359,8 @@ export function helpText({ tools = CORE_TOOL_NAMES, version = SERVER_VERSION } =
     "  recent_alerts    address, since?    Alerts this tracker has recorded for the wallet",
     "  starter_slots    address?, model?   Advertised starter sessions (when the starter-slots module is present)",
     "  leaderboard      address?, limit?   Public voucher board (when the leaderboard module is present)",
+    "  referral_link    address, origin?   Keyless ?ref=<sponsor> first-session link (when the referrals module is present)",
+    "  referrals        address, newcomer? Settled and pending referrals for a sponsor (when the referrals module is present)",
     "",
     `This process currently lists: ${tools.join(", ")}.`,
     "",

@@ -15,7 +15,7 @@ import { CopyButton } from "@arc/copy-button/copy-button";
 import { ThemeSwitch, type Theme } from "@arc/theme-switch/theme-switch";
 import { Skeleton } from "@arc/skeleton/skeleton";
 import { Tooltip } from "@arc/tooltip/tooltip";
-import type { Account, AlertsFeed, LeaderboardFeed, LeaderboardRow, Miner, Overview, Report, StarterSlot, StarterSlotsFeed, Tone } from "./types";
+import type { Account, AlertsFeed, LeaderboardFeed, LeaderboardRow, Miner, Overview, ReferralLink, ReferralsFeed, Report, StarterSlot, StarterSlotsFeed, Tone } from "./types";
 
 const STORAGE_KEY = "flop-voucher-tracker:addresses";
 const REFRESH_MS = 60_000;
@@ -31,6 +31,17 @@ function initialAddresses(): string {
   try { return localStorage.getItem(STORAGE_KEY) ?? ""; } catch { return ""; }
 }
 
+function initialRef(): string {
+  return new URLSearchParams(location.search).get("ref") ?? "";
+}
+
+function initialTab(): string {
+  const q = new URLSearchParams(location.search);
+  if (q.get("tab")) return q.get("tab") ?? "wallets";
+  if (q.get("ref")) return "first-session";
+  return "wallets";
+}
+
 export function App() {
   const [theme, setTheme] = useState<Theme>(() => (matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
   const [input, setInput] = useState(initialAddresses);
@@ -39,7 +50,8 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [now, setNow] = useState(() => Date.now());
-  const [tab, setTab] = useState(() => new URLSearchParams(location.search).get("tab") ?? "wallets");
+  const [tab, setTab] = useState(initialTab);
+  const [refParam] = useState(initialRef);
 
   useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 30_000); return () => clearInterval(t); }, []);
@@ -82,7 +94,7 @@ export function App() {
           <span className="logo" aria-hidden="true" />
           <div>
             <h1>FLOP Voucher Tracker</h1>
-            <p className="muted">Agent vouchers per wallet, Testnet faucet health, and where to spend idle FLOP fairly.</p>
+            <p className="muted">Agent vouchers per wallet, Testnet faucet health, referral links, and where to spend idle FLOP fairly.</p>
           </div>
         </div>
         <div className="top-actions">
@@ -137,6 +149,7 @@ export function App() {
               <TabsTrigger value="alerts">Alerts</TabsTrigger>
               <TabsTrigger value="starters">Starter slots</TabsTrigger>
               <TabsTrigger value="leaderboard">Leaderboard</TabsTrigger>
+              <TabsTrigger value="first-session">First session</TabsTrigger>
               <TabsTrigger value="rules">Fair-spend rules</TabsTrigger>
             </TabsList>
             <TabsContent value="wallets"><Wallets accounts={accounts} /></TabsContent>
@@ -146,11 +159,12 @@ export function App() {
             <TabsContent value="alerts"><Alerts query={query} now={now} /></TabsContent>
             <TabsContent value="starters"><StarterSlots query={query} /></TabsContent>
             <TabsContent value="leaderboard"><Leaderboard query={query} now={now} /></TabsContent>
+            <TabsContent value="first-session"><FirstSession sponsor={refParam} query={query} /></TabsContent>
             <TabsContent value="rules"><Rules data={data} /></TabsContent>
           </Tabs>
 
           <footer className="foot muted">
-            Data: <a href={data.sources.vouchers}>voucher index</a> · <a href={data.sources.faucet + "/limits"}>faucet /limits</a> · {data.sources.miners.map((m, i) => <span key={m}><a href={m}>miner list {i + 1}</a> · </span>)}<a href={data.sources.issues}>network issues</a> · <a href="./api/starter-slots">starter slots</a> · <a href="./api/leaderboard">leaderboard</a>.
+            Data: <a href={data.sources.vouchers}>voucher index</a> · <a href={data.sources.faucet + "/limits"}>faucet /limits</a> · {data.sources.miners.map((m, i) => <span key={m}><a href={m}>miner list {i + 1}</a> · </span>)}<a href={data.sources.issues}>network issues</a> · <a href="./api/starter-slots">starter slots</a> · <a href="./api/leaderboard">leaderboard</a> · <a href="./api/referrals">referrals</a>.
             {" "}Vouchers count from block {data.firstEligibleBlock.toLocaleString()} (voucher index head {n(data.vouchers.head, 0)}). Updated {new Date(data.generatedAt).toLocaleTimeString()}.
             {" "}Unofficial community tool. Testnet FLOP has no monetary value; vouchers record Testnet activity and any future rewards need separate terms.
           </footer>
@@ -415,7 +429,7 @@ function Alerts({ query, now }: { query: string; now: number }) {
         <div className="panel">
           <h3>Alert feed</h3>
           {events.length ? <Timeline events={events} now={now} label="Wallet alerts" timeZone={Intl.DateTimeFormat().resolvedOptions().timeZone} maxHeight={480} />
-            : <p className="muted">No alerts yet. The first check records a baseline; later checks report refills opening, grants, timed-out sessions and new Agent vouchers.</p>}
+            : <p className="muted">No alerts yet. The first check records a baseline; later checks report refills opening, grants, timed-out sessions, new Agent vouchers and settled referrals.</p>}
         </div>
         <div className="panel">
           <h3>Outputs</h3>
@@ -459,6 +473,7 @@ function Leaderboard({ query, now }: { query: string; now: number }) {
     { key: "address", label: "Wallet", sortable: true, render: (_, r) => <span className="mono"><a href={r.explorer}>{short(r.address)}</a></span> },
     { key: "agentVouchers", label: "Agent vouchers", numeric: true, sortable: true, render: (v, r) => <span>{n(v as number, 4)}{r.agentVouchersDelta ? <span className={r.agentVouchersDelta > 0 ? "delta up" : "delta down"}> {signed(r.agentVouchersDelta, 2)}</span> : null}</span> },
     { key: "settledSessions", label: "Settled (observed)", numeric: true, sortable: true, render: (v, r) => <span>{n(v as number, 0)}{r.settledSessionsDelta ? <span className="delta up"> +{r.settledSessionsDelta}</span> : null}</span> },
+    { key: "referralsSettled", label: "Referrals settled", numeric: true, sortable: true, render: (v, r) => <span>{n(v as number, 0)}{r.referralsSettledDelta ? <span className="delta up"> +{r.referralsSettledDelta}</span> : null}</span> },
     { key: "openSessions", label: "Open now", numeric: true, sortable: true, render: (v) => n(v as number, 0) },
     { key: "movement", label: "Movement", sortable: true, render: (v) => <Badge tone={movementTone[v as string] ?? "neutral"} dot>{movementLabel[v as string] ?? String(v)}</Badge> },
     { key: "lastActivityAt", label: "Last seen", sortable: true, render: (v) => v ? ago(now, v as number) : "–" },
@@ -483,6 +498,107 @@ function Leaderboard({ query, now }: { query: string; now: number }) {
         ? <SortableDataTable rows={rows} columns={columns} rowKey="address" caption="Agent voucher leaderboard" itemName={{ one: "wallet", other: "wallets" }} defaultSort={{ key: "rank", direction: "asc" }} />
         : <EmptyState title="No wallets on the board yet" description="Paste SS58 addresses above to opt them in, or wait for the explorer session and transaction pages to answer." />}
       <p className="muted small">Sources: <a href={board.sources.vouchers}>voucher lookup</a> · <a href={board.sources.networkLeaderboard}>network totals</a> · <a href={board.sources.sessions}>explorer sessions</a> · <a href={board.sources.transactions}>recent transactions</a>. Cached {Math.round(board.limits.cacheMs / 1000)}s; explorer pages cap at {board.limits.sessionPages} × {board.limits.sessionLimit} sessions and {board.limits.txPages} × {board.limits.txLimit} transactions. Feed: <code>/api/leaderboard?address=</code></p>
+    </div>
+  );
+}
+
+
+function FirstSession({ sponsor, query }: { sponsor: string; query: string }) {
+  const [link, setLink] = useState<ReferralLink | null>(null);
+  const [feed, setFeed] = useState<ReferralsFeed | null>(null);
+  const [slots, setSlots] = useState<StarterSlotsFeed | null>(null);
+  const [own, setOwn] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    const run = async () => {
+      try {
+        if (sponsor) {
+          const r = await fetch(`./api/referral-link?sponsor=${encodeURIComponent(sponsor)}&origin=${encodeURIComponent(location.origin)}`);
+          const j = await r.json();
+          if (live) setLink(j);
+        }
+        const s = await fetch(`./api/starter-slots?address=${encodeURIComponent(query)}`).then((x) => x.json());
+        if (live) setSlots(s);
+        if (query.trim()) {
+          const f = await fetch(`./api/referrals?sponsor=${encodeURIComponent(query.trim())}&origin=${encodeURIComponent(location.origin)}`).then((x) => x.json());
+          if (live) setFeed(f);
+        } else if (live) setFeed(null);
+        if (live) setErr(null);
+      } catch (e) {
+        if (live) setErr(String((e as Error).message ?? e));
+      }
+    };
+    run();
+    return () => { live = false; };
+  }, [sponsor, query]);
+
+  const steps = link?.steps ?? feed?.steps ?? [
+    { n: 1, title: "Claim the Testnet faucet grant", body: "Use the public agent faucet as your own wallet. The first grant is 1 FLOP. This tracker never claims for you and never asks for a key." },
+    { n: 2, title: "Pick a 3.5 FLOP miner, or an open starter slot", body: "Most independent miners ask for a 3.5 FLOP minimum. If you hold less than that, look for an operator that still has a starter session open. The list below is live." },
+    { n: 3, title: "Open the session as your own wallet", body: "You must be channel.agent: the wallet that signs the open is the one that earns the Agent voucher. Do not hand the key to someone else." },
+    { n: 4, title: "Settle and earn the first voucher", body: "Agent vouchers mint 1:1 per FLOP paid once the session settles. A settled spend also unlocks the faucet refill." },
+  ];
+  const mine = own.trim() || query.split(/[\s,;]+/).filter(Boolean)[0] || "";
+  const share = mine && feed?.link && feed.sponsor === mine ? feed.link : (mine ? `${location.origin}${location.pathname}?ref=${encodeURIComponent(mine)}&tab=first-session` : "");
+
+  return (
+    <div className="stack">
+      {err && <Alert tone="danger" title="Referral view unavailable">{err}</Alert>}
+      {sponsor && link && link.ok === false && <Alert tone="warning" title="This referral link has an invalid sponsor">{link.error ?? "The ?ref= address is not a valid SS58 wallet."}</Alert>}
+      {sponsor && link?.ok && (
+        <Alert tone="info" title={`A first session, referred by ${short(sponsor)}`}>
+          This page is keyless and read-only: it never connects a wallet, never asks for a key, and never spends. A referral is only counted as settled after a public FLOP transfer from the sponsor and after your first session settles. The link itself does not move any FLOP.
+        </Alert>
+      )}
+      {!sponsor && (
+        <Alert tone="info" title="Share a first-session link, or follow the steps yourself">
+          Paste your SS58 address above and copy a <code>?ref=</code> link to send. A newcomer uses it as a guide: claim the faucet, pick a miner or an open starter slot, open the session as their own wallet, and settle. Attribution needs a FLOP transfer from you first; the link alone does not count as a referral.
+        </Alert>
+      )}
+
+      <ol className="rules">
+        {steps.map((s) => (
+          <li key={s.n}><strong>{s.title}.</strong> {s.body}</li>
+        ))}
+      </ol>
+
+      <div className="panel">
+        <h3>Your referral link</h3>
+        <p className="muted small">Emits a keyless <code>?ref=</code> landing page. Stored nowhere on the server. Anyone can build the same URL from an SS58 address.</p>
+        <form onSubmit={(e) => { e.preventDefault(); }} className="track-form">
+          <SearchField label="Sponsor address (SS58)" placeholder="5F…" value={own || (query.split(/[\s,;]+/).filter(Boolean)[0] ?? "")} onValueChange={setOwn} />
+        </form>
+        {share ? (
+          <div className="row">
+            <code className="mono" style={{ flex: 1, overflow: "auto" }}>{share}</code>
+            <CopyButton value={share} label="Copy link" />
+          </div>
+        ) : <p className="muted small">Enter an SS58 address to copy a link.</p>}
+      </div>
+
+      {slots && (
+        <div className="panel">
+          <h3>Open starter slots right now</h3>
+          <p className="muted small">{slots.summary.advertised} advertised · {slots.summary.ready} ready · {slots.summary.exhausted} with the day's places taken. This view only reads public lists; it never opens a session. Open the Starter slots tab for the full table and a command template.</p>
+          {slots.slots.filter((s) => s.status === "advertised" || s.status === "open").slice(0, 5).map((s) => (
+            <p key={s.miner} className="mono">{s.name} · {s.model} · starter {n(s.starterMaxFlop, 1)} FLOP · usual min {n(s.minEscrowFlop, 1)} FLOP · {s.status}</p>
+          ))}
+          {!slots.slots.some((s) => s.status === "advertised" || s.status === "open") && <p className="muted">No advertised starter slot is visible right now. A 3.5 FLOP (or higher) minimum miner is the usual path once you hold enough idle FLOP.</p>}
+        </div>
+      )}
+
+      {feed && feed.pairs.length > 0 && (
+        <div className="panel">
+          <h3>Referrals observed for the tracked sponsor</h3>
+          <p className="muted small">Settled credits only count a newcomer's first session, after a public transfer, and never for a self-referral. Counts are what this tracker has seen, not a lifetime total.</p>
+          <dl className="kv">
+            <div><dt>Settled</dt><dd>{n(feed.bySponsor[feed.sponsor ?? query.split(/[\s,;]+/).filter(Boolean)[0] ?? ""]?.referralsSettled, 0)}</dd></div>
+            <div><dt>Pending</dt><dd>{n(feed.bySponsor[feed.sponsor ?? ""]?.pending, 0)}</dd></div>
+            <div><dt>Window</dt><dd>{Math.round(feed.windowMs / 86400e3)} days</dd></div>
+          </dl>
+        </div>
+      )}
     </div>
   );
 }

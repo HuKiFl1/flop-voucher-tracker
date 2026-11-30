@@ -79,10 +79,12 @@ test("help text names the core tools and does not claim optional ones are loaded
   assert.doesNotMatch(t, /private key|keystore password/i);
 });
 
-test("detectOptionalModules: starter-slots and leaderboard modules are present in this checkout", async () => {
+test("detectOptionalModules: starter-slots, leaderboard and referrals modules are present in this checkout", async () => {
   const mods = await detectOptionalModules();
   assert.equal(mods.starter_slots.present, true);
   assert.equal(mods.leaderboard.present, true);
+  assert.equal(mods.referral_link.present, true);
+  assert.equal(mods.referrals.present, true);
 });
 
 test("detectOptionalModules: loads starter-slots and leaderboard when present", async () => {
@@ -149,7 +151,7 @@ test("server: first alerts pass is silent, then minted + refill_open show up in 
   const app = createApp(cfg, { fetchImpl: demoFetch({ balances, txs: demoTxs(DEMO_NOW) }), now: () => t });
   await withClient({ app, config: cfg, optional: {} }, async ({ client }) => {
     const listed = await client.listTools();
-    assert.deepEqual(listed.tools.map((x) => x.name).sort(), [...CORE_TOOL_NAMES, "leaderboard", "starter_slots"].sort());
+    assert.deepEqual(listed.tools.map((x) => x.name).sort(), [...CORE_TOOL_NAMES, "leaderboard", "referral_link", "referrals", "starter_slots"].sort());
     for (const tool of listed.tools) {
       assert.equal(tool.annotations.readOnlyHint, true);
       assert.equal(tool.annotations.destructiveHint, false);
@@ -232,9 +234,11 @@ test("MCP server info and instructions stay keyless and read-only", async () => 
   await withClient({ app, config: cfg, optional: {} }, async ({ client }) => {
     // initialize already ran; inspect the negotiated server info via list
     const listed = await client.listTools();
-    assert.equal(listed.tools.length, 5);
+    assert.equal(listed.tools.length, 7);
     assert.ok(listed.tools.some((t) => t.name === "starter_slots"));
     assert.ok(listed.tools.some((t) => t.name === "leaderboard"));
+    assert.ok(listed.tools.some((t) => t.name === "referral_link"));
+    assert.ok(listed.tools.some((t) => t.name === "referrals"));
     const desc = listed.tools.map((t) => t.description).join(" ");
     assert.match(desc, /Read-only/);
     assert.doesNotMatch(desc, /sign a|private key|seed phrase/i);
@@ -242,23 +246,29 @@ test("MCP server info and instructions stay keyless and read-only", async () => 
   });
 });
 
-test("real createApp registers starter_slots and leaderboard and they return demo data", async () => {
+test("real createApp registers starter_slots, leaderboard, referral_link and referrals and they return demo data", async () => {
   const { app, cfg } = setupApp();
   // Omit `optional` so detection and bindAppOptional run against the real modules.
   const built = await createTrackerMcpServer({ app, config: cfg });
   assert.ok(built.tools.includes("starter_slots"), "starter_slots should register now that the module ships");
   assert.ok(built.tools.includes("leaderboard"), "leaderboard should register now that the module ships");
+  assert.ok(built.tools.includes("referral_link"), "referral_link should register now that the module ships");
+  assert.ok(built.tools.includes("referrals"), "referrals should register now that the module ships");
   assert.equal(built.modules.starter_slots.available, true);
   assert.equal(built.modules.starter_slots.via, "app");
   assert.equal(built.modules.leaderboard.available, true);
   assert.equal(built.modules.leaderboard.via, "app");
+  assert.equal(built.modules.referral_link.available, true);
+  assert.equal(built.modules.referral_link.via, "app");
+  assert.equal(built.modules.referrals.available, true);
+  assert.equal(built.modules.referrals.via, "app");
 
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "0" });
   await Promise.all([built.server.connect(serverTransport), client.connect(clientTransport)]);
   try {
     const listed = (await client.listTools()).tools.map((t) => t.name).sort();
-    assert.deepEqual(listed, [...CORE_TOOL_NAMES, "leaderboard", "starter_slots"].sort());
+    assert.deepEqual(listed, [...CORE_TOOL_NAMES, "leaderboard", "referral_link", "referrals", "starter_slots"].sort());
     for (const tool of (await client.listTools()).tools) {
       assert.equal(tool.annotations.readOnlyHint, true);
       assert.equal(tool.annotations.destructiveHint, false);
@@ -274,6 +284,17 @@ test("real createApp registers starter_slots and leaderboard and they return dem
     assert.equal(board.body.rows[0].address, DEV.alice);
     assert.equal(board.body.rows[0].agentVouchers, 38);
     assert.ok(!board.body.rows.some((r) => "highlight" in r || "isOurs" in r || "featured" in r));
+    const link = parseTool(await client.callTool({ name: "referral_link", arguments: { address: DEV.alice, origin: "https://tracker.example" } }));
+    assert.equal(link.isError, false);
+    assert.equal(link.body.ok, true);
+    assert.equal(link.body.link, `https://tracker.example/?ref=${DEV.alice}&tab=first-session`);
+    assert.equal(link.body.readOnly, true);
+    const refs = parseTool(await client.callTool({ name: "referrals", arguments: { address: DEV.alice } }));
+    assert.equal(refs.isError, false);
+    assert.equal(refs.body.readOnly, true);
+    assert.equal(refs.body.bySponsor[DEV.alice].referralsSettled, 1);
+    const settled = refs.body.pairs.find((r) => r.state === "settled");
+    assert.equal(settled.newcomer, DEV.eight);
   } finally {
     await client.close();
     await built.server.close();

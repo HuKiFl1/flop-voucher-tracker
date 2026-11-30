@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0
+
+- Referral links: a keyless `?ref=<sponsor>` first-session landing (and `node src/cli.mjs ref <ss58>`) walks a newcomer through claiming the faucet, picking a 3.5 FLOP miner or an open starter slot, opening the session as their own wallet, and settling to earn the first Agent voucher. No wallet connect, no signing, no spend.
+- Attribution from public chain data: a referral is settled only after a FLOP transfer from the sponsor, the newcomer's first session settles inside a 7-day window, the newcomer had no prior sessions, and it is not a self-referral (same address, mutual funding, or a shared first non-faucet funder). Dust under 0.5 FLOP is ignored. One newcomer credits at most one sponsor.
+- Optional claim records (`DATA_DIR/referral-claims.json` or `REFERRAL_CLAIMS`): documented JSON shape `{sponsor, newcomer, channel_id, settle_tx}` so a later sponsored-sessions profile can confirm a settle_tx. Claims cannot override a public-data rejection. Signatures are accepted as fields but not verified in this release. See `docs/referral-claim.md`.
+- Leaderboard column **Referrals settled**, and a `referral_settled` wallet alert (after the usual silent baseline pass).
+- `GET /api/referral-link?sponsor=&origin=` and `GET /api/referrals?sponsor=&newcomer=`. CLI: `ref`, `referrals`.
+- MCP tools `referral_link` and `referrals` (read-only, keyless).
+- New **First session** tab (Arc UI).
+- Still read-only and keyless: no claims, spends or signing.
+
+
 ## 0.3.0
 
 - Public Agent-voucher leaderboard: ranks wallets by Agent vouchers, observed settled sessions and recent movement.
