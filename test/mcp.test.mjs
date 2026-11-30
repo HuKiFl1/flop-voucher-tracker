@@ -79,9 +79,10 @@ test("help text names the core tools and does not claim optional ones are loaded
   assert.doesNotMatch(t, /private key|keystore password/i);
 });
 
-test("detectOptionalModules: missing siblings leave this branch standing alone", async () => {
+test("detectOptionalModules: starter-slots and leaderboard modules are present in this checkout", async () => {
   const mods = await detectOptionalModules();
-  assert.deepEqual(mods, {});
+  assert.equal(mods.starter_slots.present, true);
+  assert.equal(mods.leaderboard.present, true);
 });
 
 test("detectOptionalModules: loads starter-slots and leaderboard when present", async () => {
@@ -148,7 +149,7 @@ test("server: first alerts pass is silent, then minted + refill_open show up in 
   const app = createApp(cfg, { fetchImpl: demoFetch({ balances, txs: demoTxs(DEMO_NOW) }), now: () => t });
   await withClient({ app, config: cfg, optional: {} }, async ({ client }) => {
     const listed = await client.listTools();
-    assert.deepEqual(listed.tools.map((x) => x.name).sort(), [...CORE_TOOL_NAMES].sort());
+    assert.deepEqual(listed.tools.map((x) => x.name).sort(), [...CORE_TOOL_NAMES, "leaderboard", "starter_slots"].sort());
     for (const tool of listed.tools) {
       assert.equal(tool.annotations.readOnlyHint, true);
       assert.equal(tool.annotations.destructiveHint, false);
@@ -231,10 +232,50 @@ test("MCP server info and instructions stay keyless and read-only", async () => 
   await withClient({ app, config: cfg, optional: {} }, async ({ client }) => {
     // initialize already ran; inspect the negotiated server info via list
     const listed = await client.listTools();
-    assert.equal(listed.tools.length, 3);
+    assert.equal(listed.tools.length, 5);
+    assert.ok(listed.tools.some((t) => t.name === "starter_slots"));
+    assert.ok(listed.tools.some((t) => t.name === "leaderboard"));
     const desc = listed.tools.map((t) => t.description).join(" ");
     assert.match(desc, /Read-only/);
     assert.doesNotMatch(desc, /sign a|private key|seed phrase/i);
     void SERVER_NAME;
   });
+});
+
+test("real createApp registers starter_slots and leaderboard and they return demo data", async () => {
+  const { app, cfg } = setupApp();
+  // Omit `optional` so detection and bindAppOptional run against the real modules.
+  const built = await createTrackerMcpServer({ app, config: cfg });
+  assert.ok(built.tools.includes("starter_slots"), "starter_slots should register now that the module ships");
+  assert.ok(built.tools.includes("leaderboard"), "leaderboard should register now that the module ships");
+  assert.equal(built.modules.starter_slots.available, true);
+  assert.equal(built.modules.starter_slots.via, "app");
+  assert.equal(built.modules.leaderboard.available, true);
+  assert.equal(built.modules.leaderboard.via, "app");
+
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test-client", version: "0" });
+  await Promise.all([built.server.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    const listed = (await client.listTools()).tools.map((t) => t.name).sort();
+    assert.deepEqual(listed, [...CORE_TOOL_NAMES, "leaderboard", "starter_slots"].sort());
+    for (const tool of (await client.listTools()).tools) {
+      assert.equal(tool.annotations.readOnlyHint, true);
+      assert.equal(tool.annotations.destructiveHint, false);
+    }
+    const slots = parseTool(await client.callTool({ name: "starter_slots", arguments: { address: DEV.bob } }));
+    assert.equal(slots.isError, false);
+    assert.equal(slots.body.readOnly, true);
+    assert.ok(slots.body.slots.some((s) => s.miner === DEV.seven && s.starterMaxFlop === 0.9));
+    assert.equal(slots.body.accounts[0].choice.address, DEV.seven);
+    const board = parseTool(await client.callTool({ name: "leaderboard", arguments: { address: DEV.alice, limit: 2 } }));
+    assert.equal(board.isError, false);
+    assert.ok(board.body.rows.length <= 2);
+    assert.equal(board.body.rows[0].address, DEV.alice);
+    assert.equal(board.body.rows[0].agentVouchers, 38);
+    assert.ok(!board.body.rows.some((r) => "highlight" in r || "isOurs" in r || "featured" in r));
+  } finally {
+    await client.close();
+    await built.server.close();
+  }
 });

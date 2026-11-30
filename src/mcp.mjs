@@ -2,9 +2,9 @@
 // Read-only and keyless: the tools only read public voucher, faucet and explorer
 // data. They never sign, claim, spend or handle a key.
 //
-// Optional tools `starter_slots` and `leaderboard` are registered only when the
-// matching module is present (feat/starter-slots and feat/leaderboard). This
-// branch does not ship those modules, so it stands alone.
+// Optional tools `starter_slots` and `leaderboard` are registered when the
+// matching module is present and the app exposes starterSlots() / leaderboard().
+// In 0.3.0 both modules ship, so both tools register.
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -99,7 +99,7 @@ function isMissingModule(e) {
   return c === "ERR_MODULE_NOT_FOUND" || c === "ERR_LOAD_URL" || c === "MODULE_NOT_FOUND";
 }
 
-/** Feature-detect optional modules. Missing files are skipped; this branch has none. */
+/** Feature-detect optional modules. Missing files are skipped. */
 export async function detectOptionalModules({ baseUrl = new URL("./", import.meta.url), load } = {}) {
   const importMod = load ?? ((id) => import(id));
   const out = {};
@@ -222,9 +222,8 @@ function clipLeaderboard(board, limit) {
 }
 
 /**
- * After feat/starter-slots or feat/leaderboard is merged (or this branch is
- * rebased onto one of them), createApp exposes starterSlots() / leaderboard().
- * Those methods are the preferred call targets for the optional tools.
+ * createApp exposes starterSlots() / leaderboard() in this release, and those
+ * methods are the preferred call targets for the optional tools.
  */
 export function bindAppOptional(app) {
   const out = {};
@@ -272,8 +271,15 @@ export async function createTrackerMcpServer({ app, config, fetchImpl, now, opti
   const cfg = config ?? defaultConfig();
   const resolved = app ?? createApp(cfg, { fetchImpl, now });
   const detected = optional ?? await detectOptionalModules({ baseUrl, load });
-  // App methods from the other branches win over module stubs when both exist.
-  const modules = { ...detected, ...bindAppOptional(resolved) };
+  // Prefer a callable detected/optional entry (tests and high-level module
+  // exports). Otherwise use app.starterSlots() / app.leaderboard() when present.
+  const bound = bindAppOptional(resolved);
+  const modules = {};
+  for (const key of Object.keys(OPTIONAL_MODULES)) {
+    const found = detected[key];
+    const appFn = bound[key];
+    modules[key] = (found?.available && typeof found.fn === "function") ? found : (appFn ?? found);
+  }
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
     { instructions: "Read-only FLOP Testnet voucher tracker. Tools never sign, claim or spend. Give one SS58 address per call." },
@@ -309,8 +315,8 @@ export function helpText({ tools = CORE_TOOL_NAMES, version = SERVER_VERSION } =
     "  get_vouchers     address            Agent vouchers and idle FLOP for one wallet",
     "  refill_status    address            Faucet refill state (cooldown / open / needs spend)",
     "  recent_alerts    address, since?    Alerts this tracker has recorded for the wallet",
-    "  starter_slots    address?           Only if src/starter-slots.mjs is present",
-    "  leaderboard      limit?             Only if src/leaderboard.mjs is present",
+    "  starter_slots    address?, model?   Advertised starter sessions (when the starter-slots module is present)",
+    "  leaderboard      address?, limit?   Public voucher board (when the leaderboard module is present)",
     "",
     `This process currently lists: ${tools.join(", ")}.`,
     "",
