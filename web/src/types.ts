@@ -22,3 +22,8 @@ export interface Overview {
   reports: { ok: boolean; reports: Report[] };
   idleFlop: number;
 }
+
+export interface Refill { state: "no_grant" | "cooldown" | "open" | "awaiting_settlement" | "needs_spend"; label?: string; opensAt: number | null; cooldownLeftMs: number | null; spend: "none" | "settled" | "refunded" | "pending"; needsSpend: boolean; lastGrantAt?: number; lastGrantTx?: string | null }
+export interface AlertWallet { address: string; watched: boolean; preview?: boolean; agentVouchers: number; freeFlop: number; lastGrantAt: number | null; refill: Refill; explorerOk?: boolean }
+export interface AlertEvent { id: string; at: number; address: string; type: string; severity: "success" | "info" | "warning" | "danger"; title: string; message: string; delivered: { kind: string; ok: boolean }[] }
+export interface AlertsFeed { generatedAt: string; watching: string[]; pollMs: number; outputs: { kind: string; target: string | null }[]; wallets: AlertWallet[]; events: AlertEvent[] }

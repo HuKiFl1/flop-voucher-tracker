@@ -6,6 +6,7 @@ A read-only dashboard and CLI for FLOP Testnet agents. It shows:
 - **Faucet health.** Live `/limits` and `/health` from the Testnet faucet, folded into one state (`open`, `degraded`, `closed`, `unreachable`) with plain reasons, the agent-lane rules, the rolling 24h cap, and a timeline of state changes from a probe every minute.
 - **Stuck-claim reports.** Open faucet issues on `flop-labs/network` that match stuck-claim signals (503 busy, pending, unknown outcome, refused, `agent_spend_missing`). The faucet can say `open` while claims still stick, so the two are shown side by side.
 - **A nudge to spend idle FLOP fairly.** Holding Testnet FLOP earns nothing. For each wallet the tracker says what to do next and picks the least-loaded miner that passes an independence check (no self-pay, no paying your own operator, no wash loops). It hands you a CLI command *template* to run yourself.
+- **Wallet alerts.** Tells you when a wallet's faucet refill opens (24h after its last grant, once that grant was spent on a settled session), when a session settles and new Agent vouchers appear, and when a session times out instead. Sends to the console, a webhook, or an ntfy-style topic, and serves a feed at `/api/alerts`. Still keyless.
 
 ![Wallets](docs/screenshots/wallets-light.png)
 
@@ -47,6 +48,7 @@ Open the page, paste one or more SS58 addresses, press **Track**. Addresses stay
 ```sh
 node src/cli.mjs check 5F...,5G...          # JSON: faucet state, vouchers, nudge per wallet
 node src/cli.mjs check 5F... --others       # addresses are not yours: skip the self-pay check between them
+node src/cli.mjs alerts 5F...,5G...         # one alert pass (for cron): prints new events and refill status
 ```
 
 ### HTTP API
@@ -59,6 +61,7 @@ All `GET`, JSON, cached for 15–30 s (issue search for 15 min).
 | `/api/faucet` | faucet state, reasons, agent lane, cap, history of state changes |
 | `/api/miners` | merged miner list and operator concentration |
 | `/api/reports` | stuck-claim issue reports |
+| `/api/alerts?address=a,b&since=<ms>` | refill status per wallet and recent alert events (newest first). Hook and topic URLs are masked |
 
 ### Configuration
 
@@ -72,7 +75,10 @@ All `GET`, JSON, cached for 15–30 s (issue search for 15 min).
 | `FLOP_ISSUES_REPO` | `flop-labs/network` |
 | `OWN_OPERATORS` | empty. Endpoint domains you run, so they are never suggested |
 | `POLL_MS` | `60000` faucet probe interval (`0` turns it off) |
-| `DATA_DIR` | `./data` (faucet history, git-ignored) |
+| `DATA_DIR` | `./data` (faucet history and alert state, git-ignored) |
+| `ALERT_ADDRESSES` | empty. SS58 addresses to watch for alerts (up to 50) |
+| `ALERT_OUTPUTS` | `console` when addresses are set. Comma separated: `console`, `webhook=https://...`, `ntfy=https://ntfy.sh/<topic>` |
+| `ALERT_POLL_MS` | `300000` alert check interval (`0` turns it off) |
 
 ## How the nudge decides
 
@@ -86,6 +92,37 @@ All `GET`, JSON, cached for 15–30 s (issue search for 15 min).
 | `is_miner` | the address is a listed miner | nothing: it earns miner-fee vouchers from other agents |
 
 Agent vouchers mint 1:1 per FLOP paid on a settled session to an independent miner, from block 448,897 onward. The estimate shown is that 1:1 figure, not a promise.
+
+## Alerts
+
+```sh
+ALERT_ADDRESSES=5F...,5G... \
+ALERT_OUTPUTS=console,ntfy=https://ntfy.sh/<your-topic>,webhook=https://<your-hook> \
+npm start
+```
+
+Each check reads public data only: the voucher index and the explorer's recent transactions for each watched wallet. Faucet grants are the `utility.batchAll` calls sent by the faucet signer (from `/limits`).
+
+| Event | When |
+| --- | --- |
+| `vouchers_minted` | Agent vouchers went up, so a paid session settled |
+| `grant_received` | a new faucet grant arrived; the 24h cooldown restarts |
+| `session_timed_out` | a session from the wallet timed out and was refunded. That is not a spend and mints nothing |
+| `refill_open` | 24h have passed since the last grant **and** that grant was spent on a settled session |
+| `refill_blocked` | 24h have passed but there is no settled spend yet, so the next claim would be refused |
+
+![Alerts](docs/screenshots/alerts-light.png)
+
+Refill states shown on the **Alerts** tab and in the feed: `cooldown`, `open`, `awaiting_settlement` (a session is open), `needs_spend`, `no_grant`.
+
+Webhooks get a JSON `POST` of `{ "source": "flop-voucher-tracker", "event": {...} }`. ntfy-style outputs get the message as the body, plus `Title`, `Tags` and `Priority` headers. A failed delivery is logged and kept on the event; it is not retried.
+
+Caveats:
+
+- The first check of a wallet only records a baseline, so old activity does not trigger a burst of alerts.
+- A settlement is inferred from Agent vouchers going up, because the miner sends the `settle` call. Vouchers count only for independent miners from block 448,897, so a session paid to a non-qualifying miner never reads as settled.
+- The explorer returns the last 20 transactions and sometimes answers 503. When it does, the check keeps the last known grant and says the data may be stale.
+- The faucet has no per-address status endpoint, so the refill time is an estimate from the last grant seen.
 
 ## Fair-spend rules
 
@@ -101,7 +138,7 @@ These are this tool's own conservative rules, based on the faucet's guidance ("S
 ## Development
 
 ```sh
-npm test               # node --test: core logic + server, with offline fixtures
+npm test               # node --test: core logic, alerts and server, with offline fixtures
 npm run typecheck      # TypeScript for the page
 npm run check:arc      # every vendored Arc UI item is free tier (add --live to re-check uiarc.dev)
 npm run check:secrets  # no keys, tokens, seeds or personal data in the repo
@@ -114,7 +151,8 @@ Layout:
 src/ss58.mjs           SS58 checksum and address-list parsing (no deps)
 src/core.mjs           pure logic: vouchers, faucet state, stuck reports, miners, fairness, nudges
 src/demo-fixtures.mjs  offline fixtures (dev keys, invented numbers) for demo and tests
-src/cli.mjs            JSON CLI
+src/alerts.mjs         pure alert logic: wallet activity, refill status, event diffs, outputs
+src/cli.mjs            JSON CLI (check, alerts)
 server/app.mjs         read-only proxy + cache + faucet history + static UI
 web/                   Vite + React page built only from Arc UI free components
 scripts/arc-add.mjs    vendors Arc free items from the public uiarc.dev registry

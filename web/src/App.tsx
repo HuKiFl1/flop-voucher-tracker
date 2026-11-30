@@ -15,7 +15,7 @@ import { CopyButton } from "@arc/copy-button/copy-button";
 import { ThemeSwitch, type Theme } from "@arc/theme-switch/theme-switch";
 import { Skeleton } from "@arc/skeleton/skeleton";
 import { Tooltip } from "@arc/tooltip/tooltip";
-import type { Account, Miner, Overview, Report, Tone } from "./types";
+import type { Account, AlertsFeed, Miner, Overview, Report, Tone } from "./types";
 
 const STORAGE_KEY = "flop-voucher-tracker:addresses";
 const REFRESH_MS = 60_000;
@@ -134,12 +134,14 @@ export function App() {
               <TabsTrigger value="faucet">Faucet</TabsTrigger>
               <TabsTrigger value="miners">Miners</TabsTrigger>
               <TabsTrigger value="stuck">Stuck claims {openReports.length ? `(${openReports.length})` : ""}</TabsTrigger>
+              <TabsTrigger value="alerts">Alerts</TabsTrigger>
               <TabsTrigger value="rules">Fair-spend rules</TabsTrigger>
             </TabsList>
             <TabsContent value="wallets"><Wallets accounts={accounts} /></TabsContent>
             <TabsContent value="faucet"><Faucet data={data} now={now} /></TabsContent>
             <TabsContent value="miners"><Miners data={data} /></TabsContent>
             <TabsContent value="stuck"><Stuck reports={data.reports.reports} ok={data.reports.ok} now={now} /></TabsContent>
+            <TabsContent value="alerts"><Alerts query={query} now={now} /></TabsContent>
             <TabsContent value="rules"><Rules data={data} /></TabsContent>
           </Tabs>
 
@@ -291,6 +293,74 @@ function Stuck({ reports, ok, now }: { reports: Report[]; ok: boolean; now: numb
     { key: "updatedAt", label: "Updated", sortable: true, render: (v) => ago(now, Date.parse(v as string)) },
   ];
   return <SortableDataTable rows={reports as unknown as (Report & Record<string, unknown>)[]} columns={columns as unknown as DataColumn<Report & Record<string, unknown>>[]} rowKey="number" caption="Faucet stuck-claim reports" itemName={{ one: "report", other: "reports" }} defaultSort={{ key: "updatedAt", direction: "desc" }} />;
+}
+
+const refillTone: Record<string, Tone> = { open: "success", cooldown: "info", awaiting_settlement: "warning", needs_spend: "warning", no_grant: "neutral" };
+const refillText: Record<string, string> = { open: "Refill open", cooldown: "Cooling down", awaiting_settlement: "Waiting on settlement", needs_spend: "Needs a paid session", no_grant: "No grant seen" };
+const spendText: Record<string, string> = { settled: "settled (vouchers rose)", refunded: "timed out, refunded", pending: "session open, not settled", none: "no session since grant" };
+
+function Alerts({ query, now }: { query: string; now: number }) {
+  const [feed, setFeed] = useState<AlertsFeed | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    const load = () => fetch(`./api/alerts?address=${encodeURIComponent(query)}`).then((r) => r.json()).then((j) => { if (live) { setFeed(j); setErr(null); } }).catch((e) => live && setErr(String(e)));
+    load();
+    const t = setInterval(load, 60_000);
+    return () => { live = false; clearInterval(t); };
+  }, [query]);
+  if (err) return <Alert tone="danger" title="Alerts feed unavailable">{err}</Alert>;
+  if (!feed) return <Skeleton lines={3} label="Loading alerts" />;
+  const events: TimelineEvent[] = feed.events.map((e) => ({
+    id: e.id, at: e.at, actor: short(e.address), title: e.title.charAt(0).toLowerCase() + e.title.slice(1), meta: e.message,
+    tone: e.severity === "success" ? "success" : e.severity === "warning" || e.severity === "danger" ? "danger" : "neutral",
+    detail: e.delivered.length ? <span className="muted small">Sent to {e.delivered.map((d) => `${d.kind}${d.ok ? "" : " (failed)"}`).join(", ")}</span> : undefined,
+  }));
+  const setup = "ALERT_ADDRESSES=5F...,5G... \\\nALERT_OUTPUTS=console,ntfy=https://ntfy.sh/<your-topic>,webhook=https://<your-hook> \\\nnpm start";
+  return (
+    <div className="grid2">
+      <div className="stack">
+        {feed.wallets.length === 0 && <EmptyState title="No wallets to alert on" description="Track wallets above to preview their refill status, or set ALERT_ADDRESSES on the server to watch them and send alerts." />}
+        {feed.wallets.map((w) => {
+          const cd = w.refill.state === "cooldown" && w.refill.opensAt && w.lastGrantAt ? Math.min(100, ((now - w.lastGrantAt) / (w.refill.opensAt - w.lastGrantAt)) * 100) : null;
+          return (
+            <article key={w.address} className="panel">
+              <header className="row between">
+                <span className="mono">{short(w.address)}</span>
+                <span className="row tight">
+                  {!w.watched && <Tooltip content="Not in ALERT_ADDRESSES: status only, no alerts are sent"><Badge tone="neutral" outline>preview</Badge></Tooltip>}
+                  <Badge tone={refillTone[w.refill.state]} dot>{refillText[w.refill.state]}</Badge>
+                </span>
+              </header>
+              <dl className="kv">
+                <div><dt>Last grant</dt><dd>{w.lastGrantAt ? `${ago(now, w.lastGrantAt)}` : "–"}</dd></div>
+                <div><dt>Refill opens</dt><dd>{w.refill.opensAt ? (w.refill.opensAt > now ? `in ${Math.ceil((w.refill.opensAt - now) / 36e5)}h` : "cooldown over") : "–"}</dd></div>
+                <div><dt>Spend since grant</dt><dd>{spendText[w.refill.spend]}</dd></div>
+                <div><dt>Agent vouchers</dt><dd>{n(w.agentVouchers, 4)}</dd></div>
+              </dl>
+              {cd !== null && <Progress value={cd} label="24h cooldown" showValue />}
+              {w.explorerOk === false && <p className="muted small">Explorer did not answer; grant and session data may be stale.</p>}
+            </article>
+          );
+        })}
+      </div>
+      <div className="stack">
+        <div className="panel">
+          <h3>Alert feed</h3>
+          {events.length ? <Timeline events={events} now={now} label="Wallet alerts" timeZone={Intl.DateTimeFormat().resolvedOptions().timeZone} maxHeight={480} />
+            : <p className="muted">No alerts yet. The first check records a baseline; later checks report refills opening, grants, timed-out sessions and new Agent vouchers.</p>}
+        </div>
+        <div className="panel">
+          <h3>Outputs</h3>
+          {feed.outputs.length ? (
+            <div className="row">{feed.outputs.map((o, i) => <Badge key={i} tone="info">{o.kind}{o.target ? ` · ${o.target}` : ""}</Badge>)}</div>
+          ) : <p className="muted small">No outputs configured on this server.</p>}
+          <p className="muted small">Watching {feed.watching.length} wallet{feed.watching.length === 1 ? "" : "s"}{feed.pollMs ? `, checked every ${Math.round(feed.pollMs / 60000)} min` : ""}. Hook and topic URLs are never shown here. Feed: <code>/api/alerts?since=&lt;ms&gt;</code></p>
+          <CodeBlock code={setup} filename="watch wallets and send alerts" language="bash" />
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function Rules({ data }: { data: Overview }) {

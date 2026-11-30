@@ -41,7 +41,7 @@ export const demoMiners2 = {
 export const demoLimits = (over = {}) => ({
   network: "testnet",
   faucet: {
-    status: "open", funded: true, balanceFlop: "66500779", minBalanceFlop: "5000",
+    status: "open", signer: FAUCET_SIGNER, funded: true, balanceFlop: "66500779", minBalanceFlop: "5000",
     dailyCap: { limitFlop: "11000000", usedFlop: "307265", remainingFlop: "10692735", window: "rolling_24h", nextFreeAt: null },
     pendingGrants: 16,
     agent: {
@@ -68,8 +68,8 @@ export const demoIssues = {
   ],
 };
 
-function vouchersReply(addresses) {
-  const accounts = addresses.map((address) => ({ address, ...(demoBalances[address] ?? { freeFlop: 0, agentVouchers: 0, minerFeeVouchers: 0, minerBlockVouchers: 0 }) }));
+function vouchersReply(addresses, balances = demoBalances) {
+  const accounts = addresses.map((address) => ({ address, ...(balances[address] ?? { freeFlop: 0, agentVouchers: 0, minerFeeVouchers: 0, minerBlockVouchers: 0 }) }));
   const sum = (k) => accounts.reduce((s, a) => s + a[k], 0);
   return {
     ok: true, head: 483_100,
@@ -79,15 +79,36 @@ function vouchersReply(addresses) {
   };
 }
 
+export const FAUCET_SIGNER = "5CcDr5BcVWGqdyk7EK3S43PPd4E1yTFHPMGjtjqvRLttgXtw";
+export const DEMO_NOW = Date.parse("2026-11-30T22:00:00Z");
+const H = 3600e3;
+const tx = (section, method, sender, at, params = []) => ({ hash: `0x${(at % 1e12).toString(16).padStart(64, "0")}`, section, method, sender, params, success: true, events: [], timestamp: at });
+const grant = (to, at) => tx("utility", "batchAll", FAUCET_SIGNER, at, [[{ args: { dest: { Id: to }, value: "10,000,000,000,000,000,000" } }]]);
+
+/** Explorer transactions per wallet (newest first), relative to `now`. */
+export function demoTxs(now = DEMO_NOW) {
+  return {
+    // Alice: grant 30h ago, opened a session after it -> refill open once vouchers rose
+    [DEV.alice]: [tx("computeChannel", "forceOpen", DEV.alice, now - 20 * H), grant(DEV.alice, now - 30 * H)],
+    // Bob: grant 26h ago, session timed out -> needs a paid session
+    [DEV.bob]: [tx("computeChannel", "timeout", DEV.bob, now - 3 * H), tx("computeChannel", "forceOpen", DEV.bob, now - 4 * H), grant(DEV.bob, now - 26 * H)],
+    // Charlie: grant 5h ago -> cooling down
+    [DEV.charlie]: [grant(DEV.charlie, now - 5 * H)],
+  };
+}
+
 const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, text: async () => JSON.stringify(body) });
 
 /** A fetch() stand-in. `state` lets tests flip the faucet into failure modes. */
 export function demoFetch(state = {}) {
-  return async (url) => {
+  return async (url, opts = {}) => {
     const u = new URL(url);
+    if (state.sink && opts.method === "POST") { state.sink.push({ url: String(url), headers: opts.headers, body: opts.body }); return reply(state.sinkStatus ?? 200, { ok: true }); }
+    const m = u.pathname.match(/^\/api\/accounts\/([^/]+)\/transactions$/);
+    if (m) return state.explorerDown ? reply(503, { error: "Era-T reader unavailable" }) : reply(200, (state.txs ?? demoTxs(state.now?.() ?? DEMO_NOW))[m[1]] ?? []);
     if (u.pathname.endsWith("/limits")) return state.limitsDown ? reply(503, { error: "busy" }) : reply(200, demoLimits(state.limits));
     if (u.pathname.endsWith("/health")) return state.healthDown ? reply(503, {}) : reply(200, demoHealth(state.health));
-    if (u.pathname.endsWith("/api/vouchers")) return reply(200, vouchersReply((u.searchParams.get("address") ?? "").split(",").filter(Boolean)));
+    if (u.pathname.endsWith("/api/vouchers")) return reply(200, vouchersReply((u.searchParams.get("address") ?? "").split(",").filter(Boolean), state.balances ?? demoBalances));
     if (u.pathname.endsWith("/api/miners")) return u.hostname.includes("sslip") ? (state.minersBDown ? reply(502, {}) : reply(200, demoMiners2)) : reply(200, demoMiners);
     if (u.hostname === "api.github.com") return state.githubDown ? reply(403, { message: "rate limited" }) : reply(200, demoIssues);
     return reply(404, { error: "not found" });

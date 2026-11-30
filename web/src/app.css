@@ -38,3 +38,4 @@ code, .mono { font-family: "Geist Mono Variable", ui-monospace, monospace; font-
 .rules { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column; gap: var(--space-3); }
 .foot { font-size: var(--text-sm); border-top: 1px solid var(--border); padding-top: var(--space-4); }
 @media (max-width: 860px) { .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } .grid2 { grid-template-columns: 1fr; } .track-form { flex-direction: column; align-items: stretch; } }
+.row.tight { margin-top: 0; gap: var(--space-1); }

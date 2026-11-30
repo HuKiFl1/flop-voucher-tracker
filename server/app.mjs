@@ -6,6 +6,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, createRea
 import { join, extname, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseAddressList } from "../src/ss58.mjs";
+import { walletActivity, snapshot, diffWallet, parseOutputs, describeOutputs, deliver } from "../src/alerts.mjs";
 import {
   normalizeVouchers, faucetStatus, pushHistory, stateChanges, uptimePct, stuckClaimReports,
   normalizeMiners, mergeMiners, operatorConcentration, nudge, FIRST_ELIGIBLE_BLOCK,
@@ -34,6 +35,10 @@ export function defaultConfig(env = process.env) {
     webDir: env.WEB_DIR ?? join(ROOT, "web/dist"),
     timeoutMs: Number(env.FETCH_TIMEOUT_MS ?? 10_000),
     demo: env.DEMO === "1",
+    // Alerts: wallets to watch, where to send, how often to check (default 5 min).
+    alertAddresses: env.ALERT_ADDRESSES ?? "",
+    alertOutputs: parseOutputs(env.ALERT_OUTPUTS ?? (env.ALERT_ADDRESSES ? "console" : "")),
+    alertPollMs: Number(env.ALERT_POLL_MS ?? 300_000),
   };
 }
 
@@ -95,6 +100,87 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     return { ok: true, reports: stuckClaimReports(r.json, { now: now() }) };
   }, now);
 
+  const txsRaw = cached(60_000, async (address) => {
+    const r = await getJson(`${config.explorerUrl}/api/accounts/${address}/transactions`);
+    return r.ok ? { ok: true, txs: r.json } : { ok: false, http: r.status, txs: [] };
+  }, now);
+
+  /* ------------------------------ alerts ------------------------------ */
+  const alertsFile = join(config.dataDir, "alerts.json");
+  let alertState = { wallets: {}, events: [] };
+  try { if (existsSync(alertsFile)) alertState = JSON.parse(readFileSync(alertsFile, "utf8")); } catch { alertState = { wallets: {}, events: [] }; }
+  const MAX_EVENTS = 500;
+
+  /** Per-wallet refill + activity view. Read-only; does not touch stored state. */
+  async function walletAlertView(addresses) {
+    const raw = await faucetRaw("faucet");
+    const faucetAgent = raw.limits?.faucet?.agent ?? null;
+    const faucetSigner = raw.limits?.faucet?.signer ?? null;
+    const v = addresses.length ? await vouchersRaw(addresses.join(",")).catch(() => ({ accounts: [] })) : { accounts: [] };
+    const out = [];
+    for (const address of addresses) {
+      const account = v.accounts.find((a) => a.address === address) ?? { address, agentVouchers: 0, freeFlop: 0 };
+      const tx = await txsRaw(address).catch(() => ({ ok: false, txs: [] }));
+      const activity = walletActivity(tx.txs, { address, faucetSigner });
+      out.push({ address, account, activity, explorerOk: tx.ok, faucetAgent });
+    }
+    return out;
+  }
+
+  /** One alert pass over the watched wallets: snapshot, diff, deliver new events, persist. */
+  async function checkAlerts(addressParam = config.alertAddresses, { send = true } = {}) {
+    const { valid } = parseAddressList(addressParam);
+    const t = now();
+    const views = await walletAlertView(valid);
+    const fresh = [];
+    const known = new Set(alertState.events.map((e) => e.id));
+    for (const w of views) {
+      const prev = alertState.wallets[w.address];
+      const cur = snapshot(prev, { account: w.account, activity: w.activity, faucetAgent: w.faucetAgent, now: t });
+      if (!w.explorerOk) cur.explorerOk = false;
+      for (const e of diffWallet(prev, cur, { address: w.address, now: t })) if (!known.has(e.id)) { fresh.push(e); known.add(e.id); }
+      alertState.wallets[w.address] = cur;
+    }
+    for (const e of fresh) e.delivery = send ? await deliver(e, config.alertOutputs, { fetchImpl }) : [];
+    alertState.events = [...alertState.events, ...fresh].slice(-MAX_EVENTS);
+    try { mkdirSync(config.dataDir, { recursive: true }); writeFileSync(alertsFile, JSON.stringify(alertState)); } catch { /* read-only fs is fine */ }
+    return fresh;
+  }
+
+  async function alertsFeed(addressParam, sinceMs) {
+    const watched = parseAddressList(config.alertAddresses).valid;
+    const asked = parseAddressList(addressParam).valid;
+    const scope = asked.length ? asked : watched;
+    const t = now();
+    const wallets = [];
+    const preview = scope.filter((a) => !alertState.wallets[a]);
+    const views = preview.length ? await walletAlertView(preview) : [];
+    for (const a of scope) {
+      const stored = alertState.wallets[a];
+      if (stored) {
+        const left = stored.refill?.opensAt ? Math.max(0, stored.refill.opensAt - t) : null;
+        wallets.push({ address: a, watched: watched.includes(a), ...stored, refill: { ...stored.refill, cooldownLeftMs: left } });
+      } else {
+        const w = views.find((x) => x.address === a);
+        const snap = snapshot(undefined, { account: w.account, activity: w.activity, faucetAgent: w.faucetAgent, now: t });
+        wallets.push({ address: a, watched: false, preview: true, ...snap });
+      }
+    }
+    const events = alertState.events
+      .filter((e) => scope.includes(e.address))
+      .filter((e) => !Number.isFinite(sinceMs) || e.at > sinceMs)
+      .map(({ delivery, ...e }) => ({ ...e, delivered: (delivery ?? []).map((d) => ({ kind: d.kind, ok: d.ok })) }))
+      .reverse();
+    return {
+      generatedAt: new Date(t).toISOString(),
+      watching: watched,
+      pollMs: config.alertPollMs,
+      outputs: describeOutputs(config.alertOutputs),
+      wallets,
+      events,
+    };
+  }
+
   async function faucet() {
     const raw = await faucetRaw("faucet");
     const status = faucetStatus(raw.limits, raw.health);
@@ -153,6 +239,7 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
       if (url.pathname === "/api/faucet") return send(res, 200, { ...(await faucet()), uptime24hPct: uptimePct(history, now()), changes: stateChanges(history).slice(-50) });
       if (url.pathname === "/api/miners") { const m = await minersRaw("miners"); return send(res, 200, { list: m, concentration: operatorConcentration(m) }); }
       if (url.pathname === "/api/reports") return send(res, 200, await reportsRaw("reports"));
+      if (url.pathname === "/api/alerts") return send(res, 200, await alertsFeed(url.searchParams.get("address") ?? "", Number(url.searchParams.get("since"))));
       if (url.pathname === "/api/health") return send(res, 200, { ok: true, samples: history.length });
       if (url.pathname.startsWith("/api/")) return send(res, 404, { error: "not found" });
     } catch (e) {
@@ -171,17 +258,25 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
 
   const server = createServer((req, res) => { handle(req, res); });
   let timer = null;
+  let alertTimer = null;
   return {
     server,
     overview,
     probe,
+    checkAlerts,
+    alertsFeed,
+    get alertState() { return alertState; },
     get history() { return history; },
     start() {
       return new Promise((resolve) => server.listen(config.port, config.host, () => {
         if (config.pollMs > 0) { probe(); timer = setInterval(probe, config.pollMs); timer.unref?.(); }
+        if (config.alertAddresses && config.alertPollMs > 0) {
+          const run = () => checkAlerts().catch((e) => console.error(`alerts: ${e?.message ?? e}`));
+          run(); alertTimer = setInterval(run, config.alertPollMs); alertTimer.unref?.();
+        }
         resolve(server.address());
       }));
     },
-    stop() { clearInterval(timer); return new Promise((r) => server.close(r)); },
+    stop() { clearInterval(timer); clearInterval(alertTimer); return new Promise((r) => server.close(r)); },
   };
 }

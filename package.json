@@ -1,6 +1,6 @@
 {
   "name": "flop-voucher-tracker",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Read-only tracker for FLOP Testnet Agent vouchers per wallet, faucet health and stuck-claim reports, with nudges to spend idle grants on independent miners.",
   "license": "MIT",
   "author": "HuKiFl1",
@@ -27,6 +27,7 @@
     "start": "node server/index.mjs",
     "demo": "DEMO=1 node server/index.mjs",
     "check": "node src/cli.mjs check",
+    "alerts": "node src/cli.mjs alerts",
     "test": "node --test test/*.test.mjs",
     "check:secrets": "node scripts/check-secrets.mjs",
     "check:arc": "node scripts/check-arc.mjs",

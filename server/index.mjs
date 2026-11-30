@@ -1,20 +1,41 @@
 #!/usr/bin/env node
 import { createApp, defaultConfig } from "./app.mjs";
+import { parseOutputs } from "../src/alerts.mjs";
 
 const demo = process.env.DEMO === "1";
 const cfg = defaultConfig();
 let fetchImpl = globalThis.fetch;
+let demoState = null;
+let fx = null;
 if (demo) {
-  const { demoFetch } = await import("../src/demo-fixtures.mjs");
-  fetchImpl = demoFetch();
+  fx = await import("../src/demo-fixtures.mjs");
+  demoState = { balances: structuredClone(fx.demoBalances), txs: fx.demoTxs(Date.now()), sink: [] };
+  fetchImpl = fx.demoFetch(demoState);
   cfg.dataDir = `${cfg.dataDir}/demo`;
+  cfg.alertAddresses = cfg.alertAddresses || [fx.DEV.alice, fx.DEV.bob, fx.DEV.charlie].join(",");
+  if (!process.env.ALERT_OUTPUTS) cfg.alertOutputs = parseOutputs("console,webhook=https://hooks.example/demo,ntfy=https://ntfy.example/demo-topic");
+  cfg.alertPollMs = 0;
 }
-const app = createApp(cfg, { fetchImpl });
-if (demo && app.history.length === 0) {
-  // A short invented history so the timeline has something to show.
-  const t = Date.now();
-  const seed = [[-6.5, "open"], [-5.2, "degraded", ["/health reports ready=false"]], [-4.9, "open"], [-2.1, "closed", ["Faucet status is \"busy\""]], [-1.8, "open"]];
-  for (const [h, state, reasons = []] of seed) app.history.push({ at: t + h * 3600e3, state, pendingGrants: 16, usedPct: 2.8, reasons });
+// In demo mode the baseline check runs on a clock set a little in the past, so the
+// second check falls outside the API caches and sees the changed demo data.
+let clockOffset = demo ? -61_000 : 0;
+const app = createApp(cfg, { fetchImpl, now: () => Date.now() + clockOffset });
+if (demo) {
+  if (app.history.length === 0) {
+    // A short invented history so the timeline has something to show.
+    const t = Date.now();
+    const seed = [[-6.5, "open"], [-5.2, "degraded", ["/health reports ready=false"]], [-4.9, "open"], [-2.1, "closed", ["Faucet status is \"busy\""]], [-1.8, "open"]];
+    for (const [h, state, reasons = []] of seed) app.history.push({ at: t + h * 3600e3, state, pendingGrants: 16, usedPct: 2.8, reasons });
+  }
+  if (app.alertState.events.length === 0) {
+    // Baseline, then a settled session for Alice and a timeout for Bob, so the alert feed has events.
+    await app.checkAlerts(cfg.alertAddresses, { send: false });
+    clockOffset = 0;
+    demoState.balances[fx.DEV.alice].agentVouchers += 9.5;
+    demoState.balances[fx.DEV.alice].freeFlop = 0.31;
+    demoState.txs[fx.DEV.bob].unshift({ hash: "0xdemo", section: "computeChannel", method: "timeout", sender: fx.DEV.bob, params: [], success: true, timestamp: Date.now() - 60e3 });
+    await app.checkAlerts(cfg.alertAddresses);
+  }
 }
 const addr = await app.start();
-console.log(`flop-voucher-tracker${demo ? " (demo data)" : ""} on http://${addr.address}:${addr.port} — read-only; faucet probe every ${cfg.pollMs / 1000}s`);
+console.log(`flop-voucher-tracker${demo ? " (demo data)" : ""} on http://${addr.address}:${addr.port} — read-only; faucet probe every ${cfg.pollMs / 1000}s${cfg.alertAddresses && !demo ? `; alerts every ${cfg.alertPollMs / 1000}s` : ""}`);
