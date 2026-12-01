@@ -14,6 +14,9 @@ import { z } from "zod";
 import { createApp, defaultConfig } from "../server/app.mjs";
 import { parseAddressList } from "./ss58.mjs";
 import { presentCheckWallet } from "./check-wallet.mjs";
+import { withProvenance, provenanceFor, unknownHead } from "./provenance.mjs";
+
+export { provenanceFor };
 
 const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 export const SERVER_NAME = "flop-voucher-tracker";
@@ -24,6 +27,18 @@ const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: 
 const json = (v) => JSON.stringify(v, null, 2);
 const ok = (v) => ({ content: [{ type: "text", text: json(v) }] });
 const fail = (message, extra = {}) => ({ content: [{ type: "text", text: json({ error: message, ...extra }) }], isError: true });
+
+/** Runs a tool body and the head read together, then attaches `provenance`. */
+async function answer(app, tool, run) {
+  const headRead = typeof app?.provenance === "function"
+    ? Promise.resolve().then(() => app.provenance()).catch((e) => unknownHead(String(e?.message ?? e)))
+    : null;
+  let payload;
+  try { payload = await run(); } catch (e) {
+    return fail(String(e?.message ?? e), { provenance: await provenanceFor(app, tool, null, headRead) });
+  }
+  return ok(withProvenance(payload, await provenanceFor(app, tool, payload, headRead)));
+}
 
 /** Validates a single SS58 address. Does not touch the network. */
 export function requireAddress(address) {
@@ -238,7 +253,7 @@ function registerCore(server, app) {
   }, async ({ address }) => {
     const a = requireAddress(address);
     if (!a.ok) return fail(a.error, { address: a.address });
-    try { return ok(await getCheckWallet(app, a.address)); } catch (e) { return fail(String(e?.message ?? e)); }
+    return answer(app, "check_wallet", () => getCheckWallet(app, a.address));
   });
 
   server.registerTool("get_vouchers", {
@@ -249,7 +264,7 @@ function registerCore(server, app) {
   }, async ({ address }) => {
     const a = requireAddress(address);
     if (!a.ok) return fail(a.error, { address: a.address });
-    try { return ok(await getVouchers(app, a.address)); } catch (e) { return fail(String(e?.message ?? e)); }
+    return answer(app, "get_vouchers", () => getVouchers(app, a.address));
   });
 
   server.registerTool("refill_status", {
@@ -260,7 +275,7 @@ function registerCore(server, app) {
   }, async ({ address }) => {
     const a = requireAddress(address);
     if (!a.ok) return fail(a.error, { address: a.address });
-    try { return ok(await getRefillStatus(app, a.address)); } catch (e) { return fail(String(e?.message ?? e)); }
+    return answer(app, "refill_status", () => getRefillStatus(app, a.address));
   });
 
   server.registerTool("recent_alerts", {
@@ -276,7 +291,7 @@ function registerCore(server, app) {
     if (!a.ok) return fail(a.error, { address: a.address });
     const s = parseSince(since);
     if (!s.ok) return fail(s.error);
-    try { return ok(await getRecentAlerts(app, a.address, s.sinceMs)); } catch (e) { return fail(String(e?.message ?? e)); }
+    return answer(app, "recent_alerts", () => getRecentAlerts(app, a.address, s.sinceMs));
   });
 
   server.registerTool("sponsored_sessions", {
@@ -287,7 +302,7 @@ function registerCore(server, app) {
   }, async ({ address }) => {
     const a = requireAddress(address);
     if (!a.ok) return fail(a.error, { address: a.address });
-    try { return ok(await getSponsoredSessions(app, a.address)); } catch (e) { return fail(String(e?.message ?? e)); }
+    return answer(app, "sponsored_sessions", () => getSponsoredSessions(app, a.address));
   });
 }
 
@@ -345,7 +360,7 @@ function registerOptional(server, app, config, modules) {
       inputSchema: t.inputSchema,
       annotations: READ_ONLY,
     }, async (args = {}) => {
-      try { return ok(await found.fn({ app, args, config })); } catch (e) { return fail(String(e?.message ?? e)); }
+      return answer(app, t.name, () => found.fn({ app, args, config }));
     });
     names.push(t.name);
   }
@@ -371,7 +386,7 @@ export async function createTrackerMcpServer({ app, config, fetchImpl, now, opti
   }
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
-    { instructions: "Read-only FLOP Testnet voucher tracker. Prefer check_wallet for a one-shot view. Tools never sign, claim or spend. Give one SS58 address per call." },
+    { instructions: "Read-only FLOP Testnet voucher tracker. Prefer check_wallet for a one-shot view. Tools never sign, claim or spend. Give one SS58 address per call. Every result has a provenance object (block_hash, block_number, read_at, source); cite block_hash and read_at, and do not cite a block when status is stale or unknown." },
   );
   registerCore(server, resolved);
   const optionalNames = registerOptional(server, resolved, cfg, modules);
@@ -412,6 +427,10 @@ export function helpText({ tools = CORE_TOOL_NAMES, version = SERVER_VERSION } =
     "  referrals             address, newcomer? Settled and pending referrals for a sponsor (when the referrals module is present)",
     "",
     `This process currently lists: ${tools.join(", ")}.`,
+    "",
+    "Every result carries `provenance`: the chain head (finalized when available) read from",
+    "FLOP_RPC_URL (default https://testnet.flop.network) by block number, hash and time, whether",
+    "it was live or cached, and where the payload came from. A failed read says stale or unknown.",
     "",
     "Stdio is used when stdin is a pipe (Claude Desktop, Cursor, and other MCP clients).",
     "From a terminal this prints help and exits, unless you pass --serve.",

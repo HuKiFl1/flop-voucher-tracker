@@ -30,6 +30,7 @@ import {
 } from "../src/dashboard.mjs";
 import { DEMO_DASHBOARD_SEEDS, demoAlertEvents, demoReferralSettledEvents } from "../src/demo-fixtures.mjs";
 import { parseReferralSettledEvents, sponsoredSessionsForWallet, SPONSORED_LIMITS } from "../src/sponsored.mjs";
+import { createHeadReader, dataPathFor, DEFAULT_RPC_URL, DEFAULT_HEAD_CACHE_MS } from "../src/provenance.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const ROOT_DOCS = {
@@ -72,17 +73,23 @@ export function defaultConfig(env = process.env) {
     referralClaimsPath: env.REFERRAL_CLAIMS ?? env.REFERRAL_CLAIMS_PATH ?? "",
     // Sponsored sessions: optional agentwork.referral-settled/1 event log. Fail closed when missing.
     referralEventsPath: env.REFERRAL_EVENTS ?? env.REFERRAL_EVENTS_PATH ?? "",
+    // Provenance: chain head every answer is read against (finalized when available).
+    rpcUrl: (env.FLOP_RPC_URL ?? DEFAULT_RPC_URL).replace(/\/$/, ""),
+    headCacheMs: Number(env.HEAD_CACHE_MS ?? DEFAULT_HEAD_CACHE_MS),
+    rpcTimeoutMs: Number(env.RPC_TIMEOUT_MS ?? 5_000),
+    // How often stored alert state is refreshed by a polling server; kept even when this process does not poll.
+    alertRefreshMs: Number(env.ALERT_POLL_MS ?? 300_000),
   };
 }
 
 /** Tiny TTL cache that also de-duplicates in-flight requests. */
-function cached(ttlMs, fn, now) {
+function cached(ttlMs, fn, now, onFresh) {
   const store = new Map();
   return async (key, ...args) => {
     const hit = store.get(key);
     if (hit && now() - hit.at < ttlMs) return hit.value;
     if (hit?.pending) return hit.pending;
-    const pending = fn(key, ...args).then((value) => { store.set(key, { at: now(), value }); return value; })
+    const pending = fn(key, ...args).then((value) => { const at = now(); store.set(key, { at, value }); onFresh?.(at, value); return value; })
       .catch((e) => { store.delete(key); throw e; });
     store.set(key, { ...(hit ?? {}), pending, at: hit?.at ?? -Infinity });
     return pending;
@@ -90,6 +97,31 @@ function cached(ttlMs, fn, now) {
 }
 
 export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fetch, now = () => Date.now() } = {}) {
+  // Last successful upstream fetch per source, for the provenance data_path.
+  const fetches = {};
+  // Only a good answer counts as fetched; an HTTP error cached as a value does not.
+  const fresh = (name, good = () => true) => (at, v) => { if (good(v)) fetches[name] = at; };
+  const head = createHeadReader({
+    rpcUrl: config.rpcUrl ?? DEFAULT_RPC_URL,
+    fetchImpl,
+    now,
+    cacheMs: Number.isFinite(config.headCacheMs) ? config.headCacheMs : DEFAULT_HEAD_CACHE_MS,
+    timeoutMs: config.rpcTimeoutMs ?? 5_000,
+    demo: config.demo === true,
+  });
+
+  /** Provenance for one tool: the chain head read now plus where the payload came from. */
+  async function provenance(tool = null) {
+    const h = await head.read();
+    const t = now();
+    return tool ? { ...h, data_path: dataPathFor(tool, { config, fetches, now: t }) } : h;
+  }
+
+  /** Where a tool's payload came from, with the last good fetch per upstream. No network. */
+  function dataPath(tool) {
+    return dataPathFor(tool, { config, fetches, now: now() });
+  }
+
   const historyFile = join(config.dataDir, "faucet-history.json");
   let history = [];
   try { if (existsSync(historyFile)) history = JSON.parse(readFileSync(historyFile, "utf8")); } catch { history = []; }
@@ -122,19 +154,19 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     // /health may answer 503 with a JSON body that says why; keep it.
     const h = health.status === "fulfilled" && health.value.json && Object.keys(health.value.json).length ? health.value.json : null;
     return { limits: l, health: h, limitsHttp: limits.value?.status ?? null, healthHttp: health.value?.status ?? null };
-  }, now);
+  }, now, fresh("faucet", (v) => Boolean(v?.limits || v?.health)));
 
   const minersRaw = cached(15_000, async () => {
     const lists = await Promise.all(config.minerSources.map((src) => getJson(src.url)
       .then((r) => normalizeMiners(r.ok ? r.json : null, { source: src.url, starterMaxFlop: src.starterMaxFlop }))
       .catch(() => [])));
     return mergeMiners(lists);
-  }, now);
+  }, now, fresh("miners", (v) => Array.isArray(v) && v.length > 0));
 
   const vouchersRaw = cached(30_000, async (key) => {
     const r = await getJson(`${config.voucherApi}?address=${encodeURIComponent(key)}`);
     return { http: r.status, ...normalizeVouchers(r.json) };
-  }, now);
+  }, now, fresh("vouchers", (v) => v?.ok !== false));
 
   const slotsRaw = cached(15_000, async () => {
     const miners = await minersRaw("miners");
@@ -192,19 +224,19 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
 
     const slots = buildStarterSlots({ miners, policies, picks, offers: { data: offerRows } });
     return { slots, policies, picks, miners };
-  }, now);
+  }, now, fresh("slots"));
 
   const reportsRaw = cached(15 * 60_000, async () => {
     const q = encodeURIComponent(`repo:${config.issuesRepo} faucet in:title is:issue`);
     const r = await getJson(`https://api.github.com/search/issues?q=${q}&sort=updated&order=desc&per_page=50`, { headers: { accept: "application/vnd.github+json" } });
     if (!r.ok) return { ok: false, http: r.status, reports: [] };
     return { ok: true, reports: stuckClaimReports(r.json, { now: now() }) };
-  }, now);
+  }, now, fresh("reports", (v) => v?.ok === true));
 
   const txsRaw = cached(60_000, async (address) => {
     const r = await getJson(`${config.explorerUrl}/api/accounts/${address}/transactions`);
     return r.ok ? { ok: true, txs: r.json } : { ok: false, http: r.status, txs: [] };
-  }, now);
+  }, now, fresh("txs", (v) => v?.ok === true));
 
   /* ---------------------------- leaderboard --------------------------- */
   const leaderboardFile = join(config.dataDir, "leaderboard-snapshot.json");
@@ -235,7 +267,7 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
       if (chunk.length < limit) break;
     }
     const value = { rows, pagination, warnings, retryAfterAt, stale: false };
-    if (rows.length || !hit?.value) pageCache.set(cacheKey, { at: t, value, retryAfterAt });
+    if (rows.length || !hit?.value) { pageCache.set(cacheKey, { at: t, value, retryAfterAt }); if (rows.length) fetches.explorerPages = t; }
     else {
       // Keep the last good page and back off; do not retry immediately after a 503.
       const stale = { ...hit.value, warnings: [...(hit.value.warnings ?? []), ...warnings], stale: true, retryAfterAt };
@@ -249,7 +281,7 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     const r = await getJson(config.leaderboardApi);
     if (!r.ok) return { ok: false, http: r.status, error: r.json?.error ?? `HTTP ${r.status}`, retryAfterAt: retryAt(r.status, r.headers, now()) };
     return { http: r.status, ...normalizeNetworkLeaderboard(r.json) };
-  }, now);
+  }, now, fresh("network", (v) => v?.ok !== false));
 
   async function vouchersFor(addresses) {
     const accounts = [];
@@ -820,6 +852,7 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
           origin: url.searchParams.get("origin") || undefined,
         }));
       }
+      if (url.pathname === "/api/head") return send(res, 200, await provenance(url.searchParams.get("tool") || null));
       if (url.pathname === "/api/health") return send(res, 200, { ok: true, samples: history.length });
       if (url.pathname.startsWith("/api/")) return send(res, 404, { error: "not found" });
     } catch (e) {
@@ -858,6 +891,9 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     alertsFeed,
     leaderboard,
     dashboard,
+    provenance,
+    dataPath,
+    get fetches() { return { ...fetches }; },
     get alertState() { return alertState; },
     get history() { return history; },
     get dashboardHistory() { return dashHistory; },

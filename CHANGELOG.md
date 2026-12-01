@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.1
+
+- Provenance on every answer. Each MCP tool result (all nine tools) and each CLI JSON output now includes a `provenance` object: `read_at`, `block_number`, `block_hash` and `block_time` of the FLOP Testnet chain head read from the public RPC (`FLOP_RPC_URL`, default `https://testnet.flop.network`), `head` (`finalized`, or `best` when the node has no finalized head), `source` (`live-rpc` or `cache` with `cache_age_s` and `refresh_interval_s`), `status`, `rpc` and `error`. Verdicts can be cited and rerun by block hash and time.
+- Never a fake head. If the RPC fails, the result says `stale` (last good head, its age and the error) or `unknown` (all block fields `null`). Failed reads are held for `HEAD_CACHE_MS` (6 s) so a busy node is not hammered, and timeouts (`RPC_TIMEOUT_MS`, 5 s) do not retry as best head. `DEMO=1` reports `unknown`, and CLI `ref` (no network) reports `not-read`.
+- `provenance.data_path` documents where each tool's payload comes from (voucher index, faucet, explorer, miner lists, stored alert state, or a local event log), each source's refresh interval, and when it was last fetched in this process. Payloads that carry the voucher index head also report `index_head` and `index_lag_blocks`.
+- `GET /api/head?tool=<name>` returns the same object from the HTTP server.
+- README, AGENTS.md, SKILL.md and llms.txt document the provenance shape and the data path per tool (live vs cached, and how often each refreshes).
+- Still read-only and keyless: the RPC is used only to read the head; no claims, spends or signing.
+
+
 ## 0.6.0
 
 - MCP tool `check_wallet`: one-shot read-only view of a wallet (Agent vouchers, idle FLOP, faucet refill state, the recommended next step, and sponsored sessions when a log is present). Prefer this over calling `get_vouchers` and `refill_status` separately.

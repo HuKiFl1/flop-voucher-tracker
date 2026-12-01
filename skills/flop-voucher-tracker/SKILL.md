@@ -97,6 +97,12 @@ npx -y github:HuKiFl1/flop-voucher-tracker sponsored 5GrwvaEF5zXb26Fz9rcQpDWS57C
 
 Or call the MCP tool `sponsored_sessions`. This reads an optional `agentwork.referral-settled/1` event log (`REFERRAL_EVENTS` or `DATA_DIR/referral-settled.json`). If no log is present or an event is not well-formed, the result is `available: false` and empty lists — it does not invent sessions from transfers. See `docs/sponsored-sessions.md`.
 
+## 6. Cite what you read (provenance)
+
+Every MCP tool result and CLI JSON output has a `provenance` object: `block_number`, `block_hash` and `block_time` of the chain head (finalized when the node offers it; `head` says `finalized` or `best`), `read_at`, `source` (`live-rpc`, `cache` with `cache_age_s` and `refresh_interval_s`, or `none`), `status`, and `rpc` (default `https://testnet.flop.network`). When you report a verdict, cite `block_hash` and `read_at` so it can be rerun. If `status` is `stale` or `unknown`, say so and do not cite a block; the tracker never invents one.
+
+`provenance.data_path` says where the payload came from, because the payload is not read from the RPC: `refill_status` uses the stored alert snapshot for a watched wallet (refreshed every `ALERT_POLL_MS`, 300 s, by a polling server; the stdio MCP server never polls) and a live faucet + voucher index + explorer preview otherwise (cached 15 s / 30 s / 60 s). `sponsored_sessions` re-reads a local event log on every call and makes no network calls. AGENTS.md has the table for every tool.
+
 ## Safety
 
 Keyless and read-only. Do not paste seeds, private keys, or keystore passwords into this tool. Fair-spend checks refuse self-pay, paying an operator you run, and wash loops.

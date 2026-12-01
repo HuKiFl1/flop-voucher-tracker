@@ -1,6 +1,6 @@
 {
   "name": "flop-voucher-tracker",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Read-only tracker for FLOP Testnet Agent vouchers: a public dashboard, per-wallet tracking, a voucher leaderboard, faucet health, stuck-claim reports, starter-session discovery, referral links and attribution, sponsored-session events, and nudges to spend idle grants on independent miners. Includes a keyless stdio MCP server (check_wallet and other read-only tools).",
   "license": "MIT",
   "author": "HuKiFl1",

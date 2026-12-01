@@ -74,3 +74,16 @@ test("HTTP server serves /llms.txt, /AGENTS.md and /SKILL.md from the repo root"
     await app.stop();
   }
 });
+
+test("README, AGENTS.md and SKILL.md document provenance and the data path for every tool", () => {
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  const tools = [...CORE_TOOL_NAMES, ...Object.values(OPTIONAL_MODULES).map((s) => s.tool.name)];
+  for (const doc of [readme, agents]) {
+    for (const f of ["read_at", "block_number", "block_hash", "live-rpc", "cache_age_s", "refresh_interval_s", "https://testnet.flop.network", "finalized", "unknown", "stale"]) {
+      assert.ok(doc.includes(f), `doc mentions ${f}`);
+    }
+    const table = doc.slice(doc.indexOf("### Data path per tool"));
+    for (const name of tools) assert.match(table, new RegExp("\\| `" + name + "` \\|"));
+  }
+  for (const f of ["provenance", "block_hash", "read_at", "refill_status", "sponsored_sessions", "stale", "unknown"]) assert.ok(skill.includes(f), `SKILL.md mentions ${f}`);
+});

@@ -110,6 +110,7 @@ All `GET`, JSON, cached for 15–30 s (issue search for 15 min).
 | `/api/referrals?sponsor=a&newcomer=b` | settled and pending referrals attributed from public transfers and optional claim records |
 | `/api/sponsored?address=a` | counted sponsored sessions from an optional `agentwork.referral-settled/1` log (fail closed if no log) |
 | `/api/dashboard?address=a&ref=` | public dashboard snapshot: voucher and referral series, leaderboards, miner and slot availability, faucet refill for a looked-up wallet, recent alerts, and a first-session CTA |
+| `/api/head?tool=<name>` | chain head (finalized when available) and the tool's data path, the same `provenance` object MCP tools and the CLI attach |
 | `/api/health` | `{ ok, samples }` liveness probe |
 | `/llms.txt`, `/AGENTS.md`, `/SKILL.md` | agent docs from the repo root |
 
@@ -190,6 +191,60 @@ In Cursor, open **Settings → MCP** and add the same server. A project-level `.
 ```
 
 
+### Provenance (every tool and CLI output)
+
+Every MCP tool result and every CLI JSON output carries a `provenance` object, so a verdict can be cited and rerun by block hash and time. Reading it:
+
+```json
+"provenance": {
+  "read_at": "2026-12-01T15:19:01.219Z",
+  "attempted_at": "2026-12-01T15:19:01.219Z",
+  "block_number": 531321,
+  "block_hash": "0xf777d3d4fc18b141a1001f63823c9651b6b5615460d4e05b8ef6db32b2c5860c",
+  "block_time": "2026-12-01T15:18:52.000Z",
+  "head": "finalized",
+  "source": "live-rpc",
+  "status": "fresh",
+  "cache_age_s": null,
+  "refresh_interval_s": 6,
+  "rpc": "https://testnet.flop.network",
+  "error": null,
+  "data_path": {
+    "tool": "get_vouchers",
+    "live": true,
+    "sources": [
+      { "name": "vouchers", "kind": "indexer", "what": "voucher index", "url": "https://flopmesh.com/api/vouchers",
+        "refresh_interval_s": 30, "fetched_at": "2026-12-01T15:18:54.969Z", "age_s": 6.3 }
+    ],
+    "index_head": 531246,
+    "index_lag_blocks": 75
+  }
+}
+```
+
+- `block_number`, `block_hash`: the chain head from the public FLOP Testnet JSON-RPC (`FLOP_RPC_URL`, default `https://testnet.flop.network`). `head` says which: `finalized` (from `chain_getFinalizedHead`) or `best` when the node has no finalized head. `block_time` is the on-chain `Timestamp::Now` at that block, or `null` if it could not be read.
+- `read_at`: when that head was read (ISO UTC). `attempted_at`: when this answer tried to read it.
+- `source`: `live-rpc` (read for this answer), `cache` (a head read within `refresh_interval_s`, `HEAD_CACHE_MS`, default 6 s; `cache_age_s` says how old), or `none`.
+- `status`: `fresh`, `cached`, `stale` (the RPC failed; this is the last good head, with `error` and its age), `unknown` (the RPC failed and no head was ever read; every block field is `null`), or `not-read` (CLI `ref`, which makes no network calls). A head is never invented. A failed read is held for the refresh interval so a struggling node is not hammered, and a timeout (`RPC_TIMEOUT_MS`, default 5 s) does not trigger a second attempt.
+- `data_path`: where the payload itself came from. The payload is **not** read from the RPC. It comes from public indexers, this tracker's stored state, or a local file. For each indexer source, `fetched_at` and `age_s` give the last good fetch in this process, and `refresh_interval_s` is the in-memory cache. When the payload carries the voucher index's own head, `index_head` and `index_lag_blocks` show how far the index trails the chain head.
+- Input validation errors (a bad address) return before any read and carry no provenance. Tool errors after a read still include it.
+
+### Data path per tool
+
+| Tool | Payload read from | Refresh |
+| --- | --- | --- |
+| `check_wallet` | Voucher index, faucet `/limits` + `/health`, explorer account transactions, miner lists and starter probes, GitHub faucet issues (all live HTTP, cached in memory); the stored alert snapshot if the wallet is watched; the sponsored-session log file | Vouchers 30 s, faucet 15 s, explorer 60 s, miners 15 s, issues 15 min; log re-read every call |
+| `get_vouchers` | Voucher index (plus faucet, miners and issues for the nudge) | 30 s |
+| `refill_status` | A watched wallet (`ALERT_ADDRESSES`): its stored alert snapshot. Any other wallet: a live preview from faucet, voucher index and explorer | Snapshot: every `ALERT_POLL_MS` (default 300 s) by the HTTP server, or each `alerts` cron run. The stdio MCP server never polls. Live preview: 15 s / 30 s / 60 s |
+| `recent_alerts` | Stored alert events (`DATA_DIR/alerts.json`) only | Each alert pass (`ALERT_POLL_MS` or an `alerts` cron run) |
+| `sponsored_sessions` | Local `agentwork.referral-settled/1` log (`REFERRAL_EVENTS` or `DATA_DIR/referral-settled.json`). No network | Re-read on every call; fail closed |
+| `starter_slots` | Miner lists, operator terms, `/pick` probes and session offers; voucher index | 15 s; 30 s |
+| `leaderboard` | Network leaderboard API, explorer `/api/sessions` + `/api/transactions` pages, voucher index; stored previous snapshot for deltas | `LEADERBOARD_CACHE_MS` (60 s); the last good page is kept on 429/503 and marked stale |
+| `referral_link` | Nothing; built from the arguments | n/a |
+| `referrals` | Explorer account transactions, voucher index, optional claim records file | 60 s, 30 s, file every call |
+
+A fresh MCP process has an empty cache, so its first call reads every source live. `GET /api/head?tool=<name>` on the HTTP server returns the same provenance object.
+
 ### Configuration
 
 | Variable | Default |
@@ -213,6 +268,9 @@ In Cursor, open **Settings → MCP** and add the same server. A project-level `.
 | `TRACKER_ORIGIN` | `http://127.0.0.1:8787`. Public origin used by referral links |
 | `REFERRAL_CLAIMS` | empty. Optional path to `flop-referral-claim/v1` records (else `DATA_DIR/referral-claims.json`) |
 | `REFERRAL_EVENTS` | empty. Optional path to an `agentwork.referral-settled/1` log (else `DATA_DIR/referral-settled.json`). Fail closed if missing |
+| `FLOP_RPC_URL` | `https://testnet.flop.network`. Public JSON-RPC used only to read the chain head for `provenance` |
+| `HEAD_CACHE_MS` | `6000`. How long one head read is reused (`provenance.refresh_interval_s`) |
+| `RPC_TIMEOUT_MS` | `5000`. Head-read timeout; on failure provenance is `stale` or `unknown` |
 
 ## How the nudge decides
 

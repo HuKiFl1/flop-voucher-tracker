@@ -26,3 +26,5 @@ npm ci && npm run build && npm start
 ```
 
 MCP stdio server: `npx -y github:HuKiFl1/flop-voucher-tracker mcp`
+
+Every tool and CLI JSON output carries `provenance`: the FLOP Testnet chain head (finalized when available) it was read against, by block number, hash and time, whether it came live from the RPC or a short cache, and each payload source with its refresh interval. A failed RPC read is reported as `stale` or `unknown`, never invented.

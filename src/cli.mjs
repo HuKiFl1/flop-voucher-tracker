@@ -14,6 +14,7 @@
 import { createApp, defaultConfig } from "../server/app.mjs";
 import { parseOutputs } from "./alerts.mjs";
 import { presentCheckWallet } from "./check-wallet.mjs";
+import { withProvenance, dataPathFor, provenanceFor } from "./provenance.mjs";
 
 const [cmd, ...rest] = process.argv.slice(2);
 const usage = () => {
@@ -60,12 +61,15 @@ if (cmd === "mcp") {
     const { buildReferralLink } = await import("./referrals.mjs");
     const origin = flag("--origin") ?? base.trackerOrigin;
     const out = buildReferralLink({ origin, sponsor: addresses.split(",")[0] });
-    console.log(JSON.stringify(out, null, 2));
+    // No network for `ref`: say so instead of reading a head.
+    const provenance = { read_at: null, attempted_at: null, block_number: null, block_hash: null, block_time: null, head: null, source: "none", status: "not-read", cache_age_s: null, refresh_interval_s: null, rpc: null, error: null, data_path: dataPathFor("referral_link", { config: base }) };
+    console.log(JSON.stringify(withProvenance(out, provenance), null, 2));
     process.exit(out.ok ? 0 : 2);
   } else if (sub === "referrals") {
     const app = createApp({ ...base, pollMs: 0 });
+    const headRead = app.provenance();
     const body = await app.referrals(addresses, { newcomer: flag("--newcomer") ?? "" });
-    console.log(JSON.stringify({
+    console.log(JSON.stringify(withProvenance({
       readOnly: body.readOnly,
       sponsor: body.sponsor ?? null,
       link: body.link ?? null,
@@ -78,11 +82,12 @@ if (cmd === "mcp") {
         source: r.source, channel_id: r.channel_id ?? null, settle_tx: r.settle_tx ?? null,
         transfer: r.transfer ? { at: r.transfer.at, hash: r.transfer.hash, amountFlop: r.transfer.amountFlop } : null,
       })),
-    }, null, 2));
+    }, await provenanceFor(app, "referrals", null, headRead)), null, 2));
   } else if (sub === "leaderboard") {
     const app = createApp({ ...base, pollMs: 0 });
+    const headRead = app.provenance();
     const board = await app.leaderboard(addresses);
-    console.log(JSON.stringify({
+    console.log(JSON.stringify(withProvenance({
       network: board.network,
       coverage: board.coverage,
       movementWindow: board.movementWindow,
@@ -94,21 +99,23 @@ if (cmd === "mcp") {
         referralsSettledDelta: r.referralsSettledDelta, openSessions: r.openSessions,
         movement: r.movement, sources: r.sources, lastActivityAt: r.lastActivityAt,
       })),
-    }, null, 2));
+    }, await provenanceFor(app, "leaderboard", board, headRead)), null, 2));
   } else if (sub === "alerts") {
     const app = createApp({ ...base, pollMs: 0, alertAddresses: addresses, alertOutputs: parseOutputs(process.env.ALERT_OUTPUTS ?? "console") });
+    const headRead = app.provenance();
     const fresh = await app.checkAlerts(addresses);
     const feed = await app.alertsFeed(addresses, NaN);
-    console.log(JSON.stringify({
+    console.log(JSON.stringify(withProvenance({
       newEvents: fresh.map((e) => ({ type: e.type, address: e.address, title: e.title, delivered: e.delivery?.map((d) => ({ kind: d.kind, ok: d.ok })) })),
       wallets: feed.wallets.map((w) => ({ address: w.address, agentVouchers: w.agentVouchers, freeFlop: w.freeFlop, refill: { state: w.refill.state, label: w.refill.label, opensAt: w.refill.opensAt ? new Date(w.refill.opensAt).toISOString() : null, spend: w.refill.spend } })),
-    }, null, 2));
+    }, await provenanceFor(app, "alerts", null, headRead)), null, 2));
   } else if (sub === "starter-slots") {
     const own = !args.includes("--others");
     const model = flag("--model");
     const app = createApp({ ...base, pollMs: 0 });
+    const headRead = app.provenance();
     const body = await app.starterSlots(addresses, { model, own });
-    console.log(JSON.stringify({
+    console.log(JSON.stringify(withProvenance({
       summary: body.summary,
       notes: body.notes,
       slots: body.slots.map((s) => ({
@@ -120,11 +127,12 @@ if (cmd === "mcp") {
         recommended: s.recommended, note: s.note,
       })),
       accounts: body.accounts,
-    }, null, 2));
+    }, await provenanceFor(app, "starter_slots", null, headRead)), null, 2));
   } else if (sub === "sponsored") {
     const app = createApp({ ...base, pollMs: 0 });
+    const headRead = app.provenance();
     const body = await app.sponsored(addresses.split(",")[0]);
-    console.log(JSON.stringify({
+    console.log(JSON.stringify(withProvenance({
       readOnly: body.readOnly,
       available: body.available,
       reason: body.reason,
@@ -134,10 +142,11 @@ if (cmd === "mcp") {
       asSponsor: body.asSponsor,
       asNewcomer: body.asNewcomer,
       invalid: body.invalid,
-    }, null, 2));
+    }, await provenanceFor(app, "sponsored_sessions", null, headRead)), null, 2));
   } else {
     const own = !args.includes("--others");
     const app = createApp({ ...base, pollMs: 0 });
+    const headRead = app.provenance();
     const o = await app.overview(addresses, { own });
     const accounts = [];
     for (const a of o.vouchers.accounts) {
@@ -169,11 +178,11 @@ if (cmd === "mcp") {
         },
       });
     }
-    console.log(JSON.stringify({
+    console.log(JSON.stringify(withProvenance({
       faucet: { state: o.faucet.state, reasons: o.faucet.reasons, agent: o.faucet.agent, pendingGrants: o.faucet.pendingGrants },
       accounts,
       invalid: o.addresses.invalid,
       openStuckReports: o.reports.reports?.filter((r) => r.state === "open").length ?? null,
-    }, null, 2));
+    }, await provenanceFor(app, "check_wallet", o.vouchers, headRead)), null, 2));
   }
 }

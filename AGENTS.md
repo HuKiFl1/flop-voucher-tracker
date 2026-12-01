@@ -331,6 +331,7 @@ The dashboard process (`npm start`) is a Node HTTP server: JSON under `/api/*`, 
 | `GET /api/referrals?sponsor=a&newcomer=b` | Settled and pending referrals |
 | `GET /api/sponsored?address=a` | Counted sponsored sessions from an optional `agentwork.referral-settled/1` log. Fail closed if no log is present |
 | `GET /api/dashboard?address=a&ref=&origin=` | Public dashboard snapshot |
+| `GET /api/head?tool=<name>` | The chain head and data path every tool attaches as `provenance` (omit `tool` for the head only) |
 | `GET /api/health` | `{ "ok": true, "samples": <faucet history length> }` |
 
 `own=0` is the HTTP equivalent of `--others`. Default bind is `127.0.0.1:8787`. In production (`NODE_ENV=production`) the process binds `0.0.0.0` unless `HOST` is set. Platforms such as Render also set `PORT`.
@@ -398,7 +399,61 @@ Or, from a checkout: `"command": "node"`, `"args": ["bin/flop-voucher-tracker-mc
 | `referral_link` | `address` (sponsor, required), `origin?` | A keyless `?ref=<sponsor>` URL and the four newcomer steps |
 | `referrals` | `address` (sponsor, required), `newcomer?` | Settled and pending referrals attributed from public transfers |
 
-This release registers all nine tools. Prefer `check_wallet` for a one-shot view. Each tool returns a JSON text payload. Invalid addresses fail without hitting the network.
+This release registers all nine tools. Prefer `check_wallet` for a one-shot view. Each tool returns a JSON text payload with a `provenance` object (see below). Invalid addresses fail without hitting the network.
+
+### Provenance (every tool and CLI output)
+
+Every MCP tool result and every CLI JSON output carries a `provenance` object, so a verdict can be cited and rerun by block hash and time. Reading it:
+
+```json
+"provenance": {
+  "read_at": "2026-12-01T15:19:01.219Z",
+  "attempted_at": "2026-12-01T15:19:01.219Z",
+  "block_number": 531321,
+  "block_hash": "0xf777d3d4fc18b141a1001f63823c9651b6b5615460d4e05b8ef6db32b2c5860c",
+  "block_time": "2026-12-01T15:18:52.000Z",
+  "head": "finalized",
+  "source": "live-rpc",
+  "status": "fresh",
+  "cache_age_s": null,
+  "refresh_interval_s": 6,
+  "rpc": "https://testnet.flop.network",
+  "error": null,
+  "data_path": {
+    "tool": "get_vouchers",
+    "live": true,
+    "sources": [
+      { "name": "vouchers", "kind": "indexer", "what": "voucher index", "url": "https://flopmesh.com/api/vouchers",
+        "refresh_interval_s": 30, "fetched_at": "2026-12-01T15:18:54.969Z", "age_s": 6.3 }
+    ],
+    "index_head": 531246,
+    "index_lag_blocks": 75
+  }
+}
+```
+
+- `block_number`, `block_hash`: the chain head from the public FLOP Testnet JSON-RPC (`FLOP_RPC_URL`, default `https://testnet.flop.network`). `head` says which: `finalized` (from `chain_getFinalizedHead`) or `best` when the node has no finalized head. `block_time` is the on-chain `Timestamp::Now` at that block, or `null` if it could not be read.
+- `read_at`: when that head was read (ISO UTC). `attempted_at`: when this answer tried to read it.
+- `source`: `live-rpc` (read for this answer), `cache` (a head read within `refresh_interval_s`, `HEAD_CACHE_MS`, default 6 s; `cache_age_s` says how old), or `none`.
+- `status`: `fresh`, `cached`, `stale` (the RPC failed; this is the last good head, with `error` and its age), `unknown` (the RPC failed and no head was ever read; every block field is `null`), or `not-read` (CLI `ref`, which makes no network calls). A head is never invented. A failed read is held for the refresh interval so a struggling node is not hammered, and a timeout (`RPC_TIMEOUT_MS`, default 5 s) does not trigger a second attempt.
+- `data_path`: where the payload itself came from. The payload is **not** read from the RPC. It comes from public indexers, this tracker's stored state, or a local file. For each indexer source, `fetched_at` and `age_s` give the last good fetch in this process, and `refresh_interval_s` is the in-memory cache. When the payload carries the voucher index's own head, `index_head` and `index_lag_blocks` show how far the index trails the chain head.
+- Input validation errors (a bad address) return before any read and carry no provenance. Tool errors after a read still include it.
+
+### Data path per tool
+
+| Tool | Payload read from | Refresh |
+| --- | --- | --- |
+| `check_wallet` | Voucher index, faucet `/limits` + `/health`, explorer account transactions, miner lists and starter probes, GitHub faucet issues (all live HTTP, cached in memory); the stored alert snapshot if the wallet is watched; the sponsored-session log file | Vouchers 30 s, faucet 15 s, explorer 60 s, miners 15 s, issues 15 min; log re-read every call |
+| `get_vouchers` | Voucher index (plus faucet, miners and issues for the nudge) | 30 s |
+| `refill_status` | A watched wallet (`ALERT_ADDRESSES`): its stored alert snapshot. Any other wallet: a live preview from faucet, voucher index and explorer | Snapshot: every `ALERT_POLL_MS` (default 300 s) by the HTTP server, or each `alerts` cron run. The stdio MCP server never polls. Live preview: 15 s / 30 s / 60 s |
+| `recent_alerts` | Stored alert events (`DATA_DIR/alerts.json`) only | Each alert pass (`ALERT_POLL_MS` or an `alerts` cron run) |
+| `sponsored_sessions` | Local `agentwork.referral-settled/1` log (`REFERRAL_EVENTS` or `DATA_DIR/referral-settled.json`). No network | Re-read on every call; fail closed |
+| `starter_slots` | Miner lists, operator terms, `/pick` probes and session offers; voucher index | 15 s; 30 s |
+| `leaderboard` | Network leaderboard API, explorer `/api/sessions` + `/api/transactions` pages, voucher index; stored previous snapshot for deltas | `LEADERBOARD_CACHE_MS` (60 s); the last good page is kept on 429/503 and marked stale |
+| `referral_link` | Nothing; built from the arguments | n/a |
+| `referrals` | Explorer account transactions, voucher index, optional claim records file | 60 s, 30 s, file every call |
+
+A fresh MCP process has an empty cache, so its first call reads every source live. `GET /api/head?tool=<name>` on the HTTP server returns the same provenance object.
 
 ## Safety rules
 
@@ -411,9 +466,11 @@ This release registers all nine tools. Prefer `check_wallet` for a one-shot view
 ## Failure modes
 
 - **Faucet 503s.** `/health` or `/limits` may answer 503 (often `faucet_busy`). The tracker still reads any JSON body and folds it into faucet state (`open`, `degraded`, `closed`, `unreachable`). Open stuck-claim issues on `flop-labs/network` are listed next to that state, because the faucet can report `open` while claims still stick.
-- **Explorer 503s.** Testnet explorer pages (`/api/accounts/…/transactions`, `/api/sessions`, `/api/transactions`) sometimes return 503 (for example "Era-T reader unavailable"), especially on large pages. The tracker honours `Retry-After`, reuses the last good cache when one exists, and marks the result stale. It does **not** query a chain RPC itself, so refill estimates and explorer-backed boards may lag until the explorer recovers. Voucher totals from the community voucher index can still succeed independently.
+- **Explorer 503s.** Testnet explorer pages (`/api/accounts/…/transactions`, `/api/sessions`, `/api/transactions`) sometimes return 503 (for example "Era-T reader unavailable"), especially on large pages. The tracker honours `Retry-After`, reuses the last good cache when one exists, and marks the result stale. It reads only the chain head from the RPC (for `provenance`), not balances or sessions, so refill estimates and explorer-backed boards may lag until the explorer recovers. Compare `provenance.data_path.sources[].age_s` with the head to see how old a payload is. Voucher totals from the community voucher index can still succeed independently.
 - **`agent_spend_missing`.** The 10 FLOP refill unlocks only after the previous grant has a settled spend on an independent miner. If the grant is still idle, or a session timed out and refunded, the next claim can be refused with `agent_spend_missing`. Refill state shows `needs_spend`. A settled starter or regular session clears it.
 - **Starter 402.** A live `/pick` of 200 is not a reserved slot. Session open may still return HTTP 402 when that day's starter places are taken; the open is refunded in full at expiry. Ask again immediately before opening, with your own tooling.
+
+- **RPC busy.** The public RPC sometimes answers 429 ("Too many connections") or times out. Tools still answer; `provenance.status` is `stale` (last good head, with its age) or `unknown` (all block fields `null`). Never cite a block from an `unknown` provenance.
 
 ## Hosted copy
 
