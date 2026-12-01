@@ -25,6 +25,10 @@ import {
   extractTransfers, diffReferralEvents, DATA_LIMITS as REFERRAL_LIMITS,
   REFERRAL_WINDOW_MS, MIN_TRANSFER_FLOP, MAX_NEWCOMERS, CLAIM_SHAPE, DEFAULT_ORIGIN,
 } from "../src/referrals.mjs";
+import {
+  presentDashboard, pushSample, loadHistory, demoDashboardHistory,
+} from "../src/dashboard.mjs";
+import { DEMO_DASHBOARD_SEEDS, demoAlertEvents } from "../src/demo-fixtures.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -80,6 +84,16 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
   const historyFile = join(config.dataDir, "faucet-history.json");
   let history = [];
   try { if (existsSync(historyFile)) history = JSON.parse(readFileSync(historyFile, "utf8")); } catch { history = []; }
+
+  const dashHistoryFile = join(config.dataDir, "dashboard-history.json");
+  let dashHistory = [];
+  try { if (existsSync(dashHistoryFile)) dashHistory = loadHistory(JSON.parse(readFileSync(dashHistoryFile, "utf8"))); } catch { dashHistory = []; }
+
+  function recordDashboardSample(t, agentVouchers, referralsSettled) {
+    if (config.demo) return;
+    dashHistory = pushSample(dashHistory, { at: t, agentVouchers, referralsSettled });
+    try { mkdirSync(config.dataDir, { recursive: true }); writeFileSync(dashHistoryFile, JSON.stringify(dashHistory)); } catch { /* read-only fs is fine */ }
+  }
 
   async function getJson(url, { headers = {} } = {}) {
     const ctl = new AbortController();
@@ -568,7 +582,12 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     const attributed = attributeReferrals({
       wallets, claims: loaded.claims, faucetSigner, windowMs: config.referralWindowMs, now: t,
     });
-    return { ...attributed, claims: { ...attributed.claims, invalid: loaded.invalid.length + attributed.claims.invalid }, loadedClaims: loaded };
+    const dust = [];
+    for (const w of wallets) {
+      const extracted = extractTransfers(w.txs, { address: w.address, faucetSigner });
+      for (const row of extracted.dust) if (row.from === w.address) dust.push(row);
+    }
+    return { ...attributed, claims: { ...attributed.claims, invalid: loaded.invalid.length + attributed.claims.invalid }, loadedClaims: loaded, dust };
   }
 
   async function referralLink(sponsor, { origin } = {}) {
@@ -607,6 +626,69 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     return body;
   }
 
+  function recentAlertEvents() {
+    return alertState.events
+      .slice(-15)
+      .reverse()
+      .map(({ delivery, ...e }) => ({ ...e, delivered: (delivery ?? []).map((d) => ({ kind: d.kind, ok: d.ok })) }));
+  }
+
+  async function dashboard(addressParam = "", { ref = "", origin } = {}) {
+    const t = now();
+    const asked = parseAddressList(addressParam);
+    const envSeeds = parseAddressList([config.leaderboardAddresses, config.alertAddresses].filter(Boolean).join(",")).valid;
+    const seed = asked.valid.length ? asked.valid : (config.demo ? DEMO_DASHBOARD_SEEDS : envSeeds);
+
+    const [board, slots, f, minerList, index, feed] = await Promise.all([
+      leaderboard(addressParam),
+      starterSlots(addressParam),
+      faucet(),
+      minersRaw("miners").catch(() => []),
+      referralsIndex(seed),
+      asked.valid.length ? alertsFeed(addressParam, Number.NaN) : Promise.resolve({ wallets: [], events: [] }),
+    ]);
+
+    const settledTotal = Object.values(index.bySponsor ?? {}).reduce((s, r) => s + (r.referralsSettled ?? 0), 0);
+    const networkTotal = board.network?.ok ? (board.network.agentVouchers ?? 0) : 0;
+    if (!config.demo) recordDashboardSample(t, networkTotal, settledTotal);
+    const series = config.demo
+      ? demoDashboardHistory(t, { endVouchers: networkTotal || 60357.27, endReferrals: Math.max(12, settledTotal) })
+      : dashHistory;
+
+    let wallet = null;
+    if (feed.wallets?.length) {
+      const w = feed.wallets[0];
+      wallet = {
+        address: w.address,
+        agentVouchers: w.agentVouchers,
+        freeFlop: w.freeFlop,
+        lastGrantAt: w.lastGrantAt ?? null,
+        refill: w.refill,
+      };
+    }
+
+    let alerts = recentAlertEvents();
+    if (config.demo && alerts.length === 0) alerts = demoAlertEvents(t);
+
+    return presentDashboard({
+      now: t,
+      history: series,
+      pairs: index.pairs ?? [],
+      bySponsor: index.bySponsor ?? {},
+      dust: index.dust ?? [],
+      leaderboard: board,
+      miners: minerList,
+      slotsFeed: slots,
+      faucet: f,
+      alerts,
+      wallet,
+      demo: config.demo === true,
+      origin: origin || config.trackerOrigin,
+      ref,
+      addresses: { valid: asked.valid, invalid: asked.invalid },
+    });
+  }
+
   const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2", ".json": "application/json", ".ico": "image/x-icon" };
 
   function send(res, code, body, type = "application/json") {
@@ -641,6 +723,12 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
           origin: url.searchParams.get("origin") || undefined,
         }));
       }
+      if (url.pathname === "/api/dashboard") {
+        return send(res, 200, await dashboard(url.searchParams.get("address") ?? "", {
+          ref: url.searchParams.get("ref") ?? "",
+          origin: url.searchParams.get("origin") || undefined,
+        }));
+      }
       if (url.pathname === "/api/health") return send(res, 200, { ok: true, samples: history.length });
       if (url.pathname.startsWith("/api/")) return send(res, 404, { error: "not found" });
     } catch (e) {
@@ -670,13 +758,22 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     checkAlerts,
     alertsFeed,
     leaderboard,
+    dashboard,
     get alertState() { return alertState; },
     get history() { return history; },
+    get dashboardHistory() { return dashHistory; },
     get leaderboardSnap() { return leaderboardSnap; },
     start() {
       return new Promise((resolve) => server.listen(config.port, config.host, () => {
         if (config.pollMs > 0) {
-          const tick = () => { probe(); leaderboard("").catch((e) => console.error(`leaderboard: ${e?.message ?? e}`)); };
+          const tick = () => {
+            probe();
+            leaderboard("").then((board) => {
+              const v = board.network?.ok ? (board.network.agentVouchers ?? 0) : 0;
+              const r = dashHistory.at(-1)?.referralsSettled ?? 0;
+              recordDashboardSample(now(), v, r);
+            }).catch((e) => console.error(`leaderboard: ${e?.message ?? e}`));
+          };
           tick(); timer = setInterval(tick, config.pollMs); timer.unref?.();
         }
         if (config.alertAddresses && config.alertPollMs > 0) {

@@ -91,6 +91,7 @@ function isBalancesTransfer(t) {
 export function extractTransfers(txs, { address, faucetSigner = null } = {}) {
   const inbound = [];
   const outbound = [];
+  const dust = [];
   for (const t of txList(txs)) {
     if (!isBalancesTransfer(t)) continue;
     const at = tsMs(t.timestamp ?? t.at);
@@ -103,19 +104,23 @@ export function extractTransfers(txs, { address, faucetSigner = null } = {}) {
     const to = mentioned[0] ?? (address && address !== from ? address : null);
     if (!to || !isSs58(to)) continue;
     const amountFlop = findAmount(payload);
-    if (amountFlop !== null && amountFlop < MIN_TRANSFER_FLOP - EPS) continue;
     const row = { at, hash: t.hash ?? t.txHash ?? null, from, to, amountFlop };
-    if (address) {
-      if (to === address && from !== address) inbound.push(row);
-      else if (from === address && to !== address) outbound.push(row);
-    } else {
-      outbound.push(row);
+    const side = address
+      ? (to === address && from !== address ? "in" : (from === address && to !== address ? "out" : null))
+      : "out";
+    if (!side) continue;
+    if (amountFlop !== null && amountFlop < MIN_TRANSFER_FLOP - EPS) {
+      dust.push(row);
+      continue;
     }
+    if (side === "in") inbound.push(row);
+    else outbound.push(row);
   }
   const byTime = (a, b) => b.at - a.at;
   inbound.sort(byTime);
   outbound.sort(byTime);
-  return { inbound, outbound };
+  dust.sort(byTime);
+  return { inbound, outbound, dust };
 }
 
 /** computeChannel opens and timeouts sent by this wallet, newest first. */

@@ -15,7 +15,8 @@ import { CopyButton } from "@arc/copy-button/copy-button";
 import { ThemeSwitch, type Theme } from "@arc/theme-switch/theme-switch";
 import { Skeleton } from "@arc/skeleton/skeleton";
 import { Tooltip } from "@arc/tooltip/tooltip";
-import type { Account, AlertsFeed, LeaderboardFeed, LeaderboardRow, Miner, Overview, ReferralLink, ReferralsFeed, Report, StarterSlot, StarterSlotsFeed, Tone } from "./types";
+import type { Account, AlertsFeed, DashboardFeed, LeaderboardFeed, LeaderboardRow, Miner, Overview, ReferralLink, ReferralsFeed, Report, StarterSlot, StarterSlotsFeed, Tone } from "./types";
+import { Dashboard } from "./Dashboard";
 
 const STORAGE_KEY = "flop-voucher-tracker:addresses";
 const REFRESH_MS = 60_000;
@@ -37,9 +38,11 @@ function initialRef(): string {
 
 function initialTab(): string {
   const q = new URLSearchParams(location.search);
-  if (q.get("tab")) return q.get("tab") ?? "wallets";
+  if (q.get("tab")) return q.get("tab") ?? "dashboard";
   if (q.get("ref")) return "first-session";
-  return "wallets";
+  const path = (location.pathname.replace(/\/+$/, "") || "/");
+  if (path === "/dashboard") return "dashboard";
+  return "dashboard";
 }
 
 export function App() {
@@ -52,17 +55,29 @@ export function App() {
   const [now, setNow] = useState(() => Date.now());
   const [tab, setTab] = useState(initialTab);
   const [refParam] = useState(initialRef);
+  const [dash, setDash] = useState<DashboardFeed | null>(null);
+  const [dashError, setDashError] = useState<string | null>(null);
 
   useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 30_000); return () => clearInterval(t); }, []);
 
   const load = useCallback(async (addresses: string) => {
     setLoading(true);
+    const ref = new URLSearchParams(location.search).get("ref") ?? "";
     try {
-      const res = await fetch(`./api/overview?address=${encodeURIComponent(addresses)}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      setData(await res.json());
+      const [overviewRes, dashRes] = await Promise.all([
+        fetch(`./api/overview?address=${encodeURIComponent(addresses)}`),
+        fetch(`./api/dashboard?address=${encodeURIComponent(addresses)}&ref=${encodeURIComponent(ref)}`),
+      ]);
+      if (!overviewRes.ok) throw new Error(`HTTP ${overviewRes.status}`);
+      setData(await overviewRes.json());
       setError(null);
+      if (dashRes.ok) {
+        setDash(await dashRes.json());
+        setDashError(null);
+      } else {
+        setDashError(`HTTP ${dashRes.status}`);
+      }
     } catch (e) {
       setError(String((e as Error).message ?? e));
     } finally { setLoading(false); }
@@ -94,7 +109,7 @@ export function App() {
           <span className="logo" aria-hidden="true" />
           <div>
             <h1>FLOP Voucher Tracker</h1>
-            <p className="muted">Agent vouchers per wallet, Testnet faucet health, referral links, and where to spend idle FLOP fairly.</p>
+            <p className="muted">A public dashboard for Testnet Agent vouchers, referrals, miner availability and faucet status — plus per-wallet tracking. Keyless and read-only.</p>
           </div>
         </div>
         <div className="top-actions">
@@ -133,15 +148,24 @@ export function App() {
 
       {!data && loading ? <Skeleton lines={4} label="Loading tracker" /> : data && (
         <>
-          <section className="metrics" aria-label="Summary">
-            <MetricCard label="Agent vouchers" value={Math.round(totalVouchers)} context={`${accounts.length} tracked wallet${accounts.length === 1 ? "" : "s"}`} />
-            <MetricCard label="Idle FLOP to spend" value={Math.round(data.idleFlop)} suffix=" FLOP" context={`${n(data.idleFlop, 4)} FLOP exact · holding earns nothing`} />
-            <MetricCard label="Share of agent vouchers" value={Math.round(share * 100)} suffix=" bps" context={`${n(share, 4)}% of ${n(data.vouchers.network?.agentTotal, 0)} network total`} />
-            <MetricCard label="Ready miners" value={data.miners.concentration.readyCount} context={`${data.miners.concentration.operators.length} operator${data.miners.concentration.operators.length === 1 ? "" : "s"} listed`} />
-          </section>
+          {tab !== "dashboard" && (
+            <section className="metrics" aria-label="Summary">
+              <MetricCard label="Agent vouchers" value={Math.round(totalVouchers)} context={`${accounts.length} tracked wallet${accounts.length === 1 ? "" : "s"}`} />
+              <MetricCard label="Idle FLOP to spend" value={Math.round(data.idleFlop)} suffix=" FLOP" context={`${n(data.idleFlop, 4)} FLOP exact · holding earns nothing`} />
+              <MetricCard label="Share of agent vouchers" value={Math.round(share * 100)} suffix=" bps" context={`${n(share, 4)}% of ${n(data.vouchers.network?.agentTotal, 0)} network total`} />
+              <MetricCard label="Ready miners" value={data.miners.concentration.readyCount} context={`${data.miners.concentration.operators.length} operator${data.miners.concentration.operators.length === 1 ? "" : "s"} listed`} />
+            </section>
+          )}
 
-          <Tabs value={tab} onValueChange={(v) => { setTab(v); const u = new URL(location.href); u.searchParams.set("tab", v); history.replaceState(null, "", u); }}>
+          <Tabs value={tab} onValueChange={(v) => {
+            setTab(v);
+            const u = new URL(location.href);
+            u.searchParams.set("tab", v);
+            if (u.pathname.replace(/\/+$/, "") === "/dashboard") u.pathname = "/";
+            history.replaceState(null, "", u);
+          }}>
             <TabsList aria-label="Sections">
+              <TabsTrigger value="dashboard">Dashboard</TabsTrigger>
               <TabsTrigger value="wallets">Wallets</TabsTrigger>
               <TabsTrigger value="faucet">Faucet</TabsTrigger>
               <TabsTrigger value="miners">Miners</TabsTrigger>
@@ -152,6 +176,15 @@ export function App() {
               <TabsTrigger value="first-session">First session</TabsTrigger>
               <TabsTrigger value="rules">Fair-spend rules</TabsTrigger>
             </TabsList>
+            <TabsContent value="dashboard">
+              {dash ? <Dashboard data={dash} now={now} onFirstSession={() => {
+                setTab("first-session");
+                const u = new URL(location.href);
+                u.pathname = "/";
+                u.searchParams.set("tab", "first-session");
+                history.replaceState(null, "", u);
+              }} /> : dashError ? <Alert tone="danger" title="Could not load the dashboard">{dashError}</Alert> : <Skeleton lines={4} label="Loading dashboard" />}
+            </TabsContent>
             <TabsContent value="wallets"><Wallets accounts={accounts} /></TabsContent>
             <TabsContent value="faucet"><Faucet data={data} now={now} /></TabsContent>
             <TabsContent value="miners"><Miners data={data} /></TabsContent>
@@ -164,7 +197,7 @@ export function App() {
           </Tabs>
 
           <footer className="foot muted">
-            Data: <a href={data.sources.vouchers}>voucher index</a> · <a href={data.sources.faucet + "/limits"}>faucet /limits</a> · {data.sources.miners.map((m, i) => <span key={m}><a href={m}>miner list {i + 1}</a> · </span>)}<a href={data.sources.issues}>network issues</a> · <a href="./api/starter-slots">starter slots</a> · <a href="./api/leaderboard">leaderboard</a> · <a href="./api/referrals">referrals</a>.
+            Data: <a href={data.sources.vouchers}>voucher index</a> · <a href={data.sources.faucet + "/limits"}>faucet /limits</a> · {data.sources.miners.map((m, i) => <span key={m}><a href={m}>miner list {i + 1}</a> · </span>)}<a href={data.sources.issues}>network issues</a> · <a href="./api/dashboard">dashboard</a> · <a href="./api/starter-slots">starter slots</a> · <a href="./api/leaderboard">leaderboard</a> · <a href="./api/referrals">referrals</a>.
             {" "}Vouchers count from block {data.firstEligibleBlock.toLocaleString()} (voucher index head {n(data.vouchers.head, 0)}). Updated {new Date(data.generatedAt).toLocaleTimeString()}.
             {" "}Unofficial community tool. Testnet FLOP has no monetary value; vouchers record Testnet activity and any future rewards need separate terms.
           </footer>

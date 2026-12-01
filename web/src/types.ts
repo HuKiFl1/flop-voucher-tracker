@@ -113,3 +113,47 @@ export interface ReferralsFeed {
   pairs: ReferralPair[];
   bySponsor: Record<string, { address: string; referralsSettled: number; pending: number; rejected: number; claimedUnverified: number; newcomers: string[] }>;
 }
+
+export interface DashboardPoint { key: string; label: string; axisLabel?: string; values: Record<string, number | undefined> }
+export interface DashboardBar { key: string; label: string; axisLabel?: string; value: number }
+export interface DashboardReason { reason: string; label: string; count: number }
+export interface DashboardEarner { rank: number; address: string; explorer: string | null; agentVouchers: number; referralsSettled: number; settledSessions: number; movement: string }
+export interface DashboardSponsor { rank: number; address: string; referralsSettled: number; pending: number; rejected: number; claimedUnverified: number; newcomers: string[] }
+export interface DashboardMiner {
+  name: string | null; miner: string; operator: string | null; model: string | null;
+  ready: boolean; minEscrowFlop: number | null; starterMaxFlop: number | null; slotStatus: string | null; waiting: number;
+}
+export interface DashboardFeed {
+  generatedAt: string;
+  demo: boolean;
+  readOnly: boolean;
+  keyless: boolean;
+  window: { days: number; from: string; to: string };
+  note: string | null;
+  limits: string[];
+  addresses: { valid: string[]; invalid: { address: string; reason: string }[] };
+  vouchers: {
+    networkTotal: number; earnedInWindow: number; agentWallets: number | null;
+    series: DashboardPoint[]; daily: DashboardBar[]; sparkline: number[]; sparklineLabels: string[];
+    topEarners: DashboardEarner[];
+  };
+  referrals: {
+    settled: number; pending: number; rejected: number; claimedUnverified: number;
+    reasons: DashboardReason[]; series: DashboardPoint[]; daily: DashboardBar[];
+    period: string; topSponsors: DashboardSponsor[];
+  };
+  miners: {
+    ready: number; listed: number; operators: number;
+    slotsAdvertised: number; slotsReady: number; slotsExhausted: number;
+    lowestMinEscrowFlop: number | null; list: DashboardMiner[];
+  };
+  faucet: {
+    state: string; reasons: string[];
+    dailyCap: { limitFlop: number; usedFlop: number; remainingFlop: number; usedPct: number } | null;
+    pendingGrants: number | null;
+    agent: { firstGrantFlop?: number; refillFlop?: number; rolling24hCapFlop?: number; cooldownSeconds?: number; rolloverRequiresSpend?: boolean; claimPath?: string | null } | null;
+  } | null;
+  wallet: { address: string; agentVouchers: number; freeFlop: number; lastGrantAt: number | null; refill: Refill } | null;
+  alerts: { events: AlertEvent[] };
+  cta: { href: string; label: string };
+}

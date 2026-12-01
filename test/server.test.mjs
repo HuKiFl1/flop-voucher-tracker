@@ -302,3 +302,59 @@ test("http: GET /api/referral-link and /api/referrals are read-only", async () =
     assert.equal((await fetch(`${base}/api/referral-link`)).status, 200); // still 200, body.ok false
   });
 });
+
+test("dashboard: demo series, reason counts, miner escrow, wallet refill and keyless CTA", async () => {
+  const { app } = setup({}, { config: { demo: true } });
+  const d = await app.dashboard("", { ref: DEV.alice, origin: "https://tracker.example" });
+  assert.equal(d.readOnly, true);
+  assert.equal(d.keyless, true);
+  assert.equal(d.demo, true);
+  assert.equal(d.vouchers.series.length, 14);
+  assert.equal(d.vouchers.networkTotal, 60357.27);
+  assert.ok(d.vouchers.earnedInWindow > 0);
+  assert.equal(d.referrals.settled, 1);
+  assert.equal(d.referrals.pending, 1);
+  assert.ok(d.referrals.rejected >= 2, "prior_session plus dust");
+  assert.ok(d.referrals.reasons.some((r) => r.reason === "prior_session"));
+  assert.ok(d.referrals.reasons.some((r) => r.reason === "dust"));
+  assert.equal(d.referrals.topSponsors[0].address, DEV.alice);
+  assert.ok(d.vouchers.topEarners.some((r) => r.address === DEV.alice));
+  assert.ok(d.miners.ready >= 1);
+  assert.equal(d.miners.lowestMinEscrowFlop, 3.5);
+  assert.equal(d.faucet.state, "open");
+  assert.equal(d.cta.href, `https://tracker.example/?ref=${DEV.alice}&tab=first-session`);
+  assert.ok(d.alerts.events.length >= 1);
+  assert.equal(d.wallet, null);
+});
+
+test("dashboard: looked-up wallet includes faucet refill countdown", async () => {
+  const { app } = setup({}, { config: { demo: true } });
+  const d = await app.dashboard(DEV.charlie);
+  assert.equal(d.wallet.address, DEV.charlie);
+  assert.equal(d.wallet.refill.state, "cooldown");
+  assert.ok(d.wallet.refill.opensAt > Date.parse("2026-11-30T22:00:00Z"));
+  assert.deepEqual(d.addresses.valid, [DEV.charlie]);
+});
+
+test("dashboard: live mode records a history sample and notes a short series", async () => {
+  const { app } = setup(); // demo defaults to false via defaultConfig({})
+  assert.equal(app.dashboardHistory.length, 0);
+  const d = await app.dashboard("");
+  assert.equal(d.demo, false);
+  assert.equal(app.dashboardHistory.length, 1);
+  assert.equal(app.dashboardHistory[0].agentVouchers, 60357.27);
+  assert.match(d.note, /began sampling|begins sampling/);
+});
+
+test("http: GET /api/dashboard is read-only and /dashboard serves the UI", async () => {
+  const { app } = setup({}, { config: { demo: true } });
+  await withServer(app, async (base) => {
+    const d = await (await fetch(`${base}/api/dashboard?address=${DEV.alice}&ref=${DEV.alice}`)).json();
+    assert.equal(d.readOnly, true);
+    assert.equal(d.wallet.address, DEV.alice);
+    assert.equal((await fetch(`${base}/api/dashboard`, { method: "POST" })).status, 405);
+    const page = await fetch(`${base}/dashboard`);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("content-type"), /html/);
+  });
+});

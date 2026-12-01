@@ -43,3 +43,24 @@ code, .mono { font-family: "Geist Mono Variable", ui-monospace, monospace; font-
 .delta { font-variant-numeric: tabular-nums; font-size: var(--text-xs); margin-left: 0.25em; }
 .delta.up { color: var(--success); }
 .delta.down { color: var(--danger); }
+
+.cta-banner { display: flex; justify-content: space-between; align-items: center; gap: var(--space-4); padding: var(--space-6); background: color-mix(in oklab, var(--accent) 12%, var(--surface-raised)); border: 1px solid color-mix(in oklab, var(--accent) 40%, var(--border)); border-radius: var(--radius-surface, 16px); box-shadow: var(--shadow-raised); flex-wrap: wrap; }
+.cta-banner h2 { font-family: var(--font-display); font-size: var(--text-xl); letter-spacing: var(--tracking-display, -0.01em); margin: 0 0 var(--space-2); }
+.cta-banner p { margin: 0; max-width: 42rem; }
+.cta-link { display: inline-flex; align-items: center; justify-content: center; padding: var(--space-3) var(--space-5); border-radius: var(--radius-control, 999px); background: var(--accent-strong, var(--accent)); color: var(--accent-foreground, #fff); text-decoration: none; font-weight: 600; white-space: nowrap; box-shadow: var(--shadow-resting); }
+.cta-link:hover { filter: brightness(1.05); }
+.cta-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+:root[data-theme="dark"] .cta-link { color: #fff; }
+.stat-card { background: var(--surface-raised); border: 1px solid var(--border); border-radius: var(--radius-surface, 16px); padding: var(--space-5); box-shadow: var(--shadow-resting); min-width: 0; display: flex; flex-direction: column; gap: var(--space-2); }
+.stat-label { margin: 0; font-size: var(--text-sm); color: var(--text-secondary); }
+.stat-value { margin: 0; font-family: var(--font-display); font-size: var(--text-3xl, 2rem); font-variant-numeric: tabular-nums; letter-spacing: var(--tracking-display, -0.02em); line-height: 1.1; }
+.spark-card { gap: var(--space-3); }
+.reason-row { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; margin-top: var(--space-3); }
+.subhead { margin-top: var(--space-4); }
+.dash .panel { min-width: 0; overflow-x: auto; }
+@media (max-width: 640px) {
+  .metrics { grid-template-columns: 1fr; }
+  .shell { padding: var(--space-4) var(--space-4) var(--space-12); }
+  .cta-link { width: 100%; }
+  .nudges { grid-template-columns: 1fr; }
+}

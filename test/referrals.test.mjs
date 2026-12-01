@@ -43,12 +43,15 @@ test("extractTransfers: inbound and outbound, skips faucet grants and dust", () 
     transfer(EIGHT, DEV.bob, NOW - 1 * H, 1),
     tx("computeChannel", "forceOpen", EIGHT, NOW - 2 * H),
   ];
-  const { inbound, outbound } = extractTransfers(txs, { address: EIGHT, faucetSigner: FAUCET });
+  const { inbound, outbound, dust } = extractTransfers(txs, { address: EIGHT, faucetSigner: FAUCET });
   assert.equal(inbound.length, 1);
   assert.equal(inbound[0].from, DEV.alice);
   assert.ok(Math.abs(inbound[0].amountFlop - 3.5) < 1e-6);
   assert.equal(outbound.length, 1);
   assert.equal(outbound[0].to, DEV.bob);
+  assert.equal(dust.length, 1);
+  assert.equal(dust[0].from, DEV.alice);
+  assert.ok(dust[0].amountFlop < 0.5);
 });
 
 test("extractSessions: first open is the earliest, timeouts are listed", () => {

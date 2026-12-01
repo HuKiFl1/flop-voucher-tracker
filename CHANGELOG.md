@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0
+
+- Public, keyless referral and voucher dashboard (default tab, also at `/dashboard`). No wallet connect.
+- At a glance: network Agent vouchers over time (Arc line chart) plus a top-earners leaderboard; referrals settled over time (Arc bar chart) plus a top-sponsors leaderboard; pending vs settled vs rejected counts with reasons (self-referral, prior session, dust); live miner and starter-slot availability with minimum escrow; faucet refill status and a countdown for a looked-up wallet; a recent alerts feed; and a prominent **Get your first voucher** CTA that opens the `?ref=` first-session flow.
+- `GET /api/dashboard?address=&ref=&origin=`: one read-only snapshot. Live mode samples `DATA_DIR/dashboard-history.json` on the existing poll tick (about hourly); an empty series notes that it starts when this tracker begins sampling. DEMO=1 uses an invented 14-day series.
+- Mobile-friendly layout (metrics stack, scrollable tables, a full-width CTA).
+- Still read-only and keyless: no claims, spends or signing.
+
+
 ## 0.4.0
 
 - Referral links: a keyless `?ref=<sponsor>` first-session landing (and `node src/cli.mjs ref <ss58>`) walks a newcomer through claiming the faucet, picking a 3.5 FLOP miner or an open starter slot, opening the session as their own wallet, and settling to earn the first Agent voucher. No wallet connect, no signing, no spend.

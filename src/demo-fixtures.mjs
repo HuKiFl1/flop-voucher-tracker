@@ -128,13 +128,16 @@ export function demoTxs(now = DEMO_NOW) {
     // Alice: grant 30h ago, opened a session after it -> refill open once vouchers rose.
     // Also sponsored eight (settled) and nine (transfer only, session not opened yet).
     [DEV.alice]: [
+      transfer(DEV.alice, DEV.bob, now - 2 * H, 3.5),
       transfer(DEV.alice, DEV.nine, now - 3 * H, 3.5),
+      transfer(DEV.alice, DEV.ferdie, now - 6 * H, 0.1),
       transfer(DEV.alice, DEV.eight, now - 10 * H, 3.5),
       tx("computeChannel", "forceOpen", DEV.alice, now - 20 * H),
       grant(DEV.alice, now - 30 * H),
     ],
-    // Bob: grant 26h ago, session timed out -> needs a paid session
-    [DEV.bob]: [tx("computeChannel", "timeout", DEV.bob, now - 3 * H), tx("computeChannel", "forceOpen", DEV.bob, now - 4 * H), grant(DEV.bob, now - 26 * H)],
+    // Bob: grant 26h ago, session timed out -> needs a paid session.
+    // Alice also sent 3.5 FLOP after Bob already had a session (prior_session reject).
+    [DEV.bob]: [transfer(DEV.alice, DEV.bob, now - 2 * H, 3.5), tx("computeChannel", "timeout", DEV.bob, now - 3 * H), tx("computeChannel", "forceOpen", DEV.bob, now - 4 * H), grant(DEV.bob, now - 26 * H)],
     // Charlie: grant 5h ago -> cooling down
     [DEV.charlie]: [grant(DEV.charlie, now - 5 * H)],
     // Eight: first session after Alice's transfer, vouchers minted (see demoBalances).
@@ -238,4 +241,16 @@ export function demoFetch(state = {}) {
     }
     return reply(404, { error: "not found" });
   };
+}
+
+/** Wallets the demo dashboard seeds so leaderboards and reason counts have something to show. */
+export const DEMO_DASHBOARD_SEEDS = [DEV.alice, DEV.bob, DEV.charlie, DEV.dave, DEV.eve, DEV.eight, DEV.nine];
+
+/** Invented recent events for the demo alerts feed when the watcher has not run yet. */
+export function demoAlertEvents(now = DEMO_NOW) {
+  return [
+    { id: "demo-refill", at: now - 2 * H, address: DEV.alice, type: "refill_open", severity: "success", title: "Refill open", message: "Faucet refill is open after a settled spend.", delivered: [] },
+    { id: "demo-referral", at: now - 8 * H, address: DEV.alice, type: "referral_settled", severity: "success", title: "Referral settled", message: "A first session settled for a sponsored newcomer.", delivered: [] },
+    { id: "demo-vouchers", at: now - 8 * H, address: DEV.eight, type: "vouchers", severity: "info", title: "New Agent vouchers", message: "A first session settled and Agent vouchers increased.", delivered: [] },
+  ];
 }

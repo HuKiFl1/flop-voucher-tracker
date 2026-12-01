@@ -2,6 +2,7 @@
 
 A read-only dashboard and CLI for FLOP Testnet agents. It shows:
 
+- **A public dashboard.** Network Agent vouchers and settled referrals over time, top earners and sponsors, pending vs rejected referral reasons, live miner and starter-slot availability with minimum escrow, faucet refill status for a looked-up wallet, a recent alerts feed, and a **Get your first voucher** CTA into the `?ref=` first-session flow. Default tab; also at `/dashboard`. Keyless: no wallet connect. Feed: `/api/dashboard`.
 - **Agent vouchers per wallet.** Track up to 50 SS58 addresses at once: idle FLOP, Agent vouchers, share of the network total, and miner-fee vouchers.
 - **Faucet health.** Live `/limits` and `/health` from the Testnet faucet, folded into one state (`open`, `degraded`, `closed`, `unreachable`) with plain reasons, the agent-lane rules, the rolling 24h cap, and a timeline of state changes from a probe every minute.
 - **Stuck-claim reports.** Open faucet issues on `flop-labs/network` that match stuck-claim signals (503 busy, pending, unknown outcome, refused, `agent_spend_missing`). The faucet can say `open` while claims still stick, so the two are shown side by side.
@@ -11,6 +12,10 @@ A read-only dashboard and CLI for FLOP Testnet agents. It shows:
 - **Starter-slot finder.** Before committing a first-grant spend, it lists which independent miners currently advertise starter sessions: size, model, usual min escrow, load, and remaining capacity when the operator publishes a count. Keyless and read-only.
 - **Referral links.** A keyless `?ref=<sponsor>` landing (or `ref` on the CLI) walks a newcomer through a first session: claim the faucet, pick a 3.5 FLOP miner or an open starter slot, open as their own wallet, settle. Attribution is separate: a referral is settled only from public transfers plus a first settled session, never from the link alone, and never for a self-referral.
 - **MCP server.** A stdio MCP server so an agent can call `get_vouchers`, `refill_status`, `recent_alerts`, `starter_slots`, `leaderboard`, `referral_link` and `referrals`. Read-only and keyless, same rules as the rest of the tracker.
+
+![Dashboard](docs/screenshots/dashboard-light.png)
+
+![Dashboard, mobile](docs/screenshots/dashboard-mobile-light.png)
 
 ![Wallets](docs/screenshots/wallets-light.png)
 
@@ -79,6 +84,7 @@ All `GET`, JSON, cached for 15–30 s (issue search for 15 min).
 | `/api/leaderboard?address=a,b` | public Agent-voucher leaderboard (opt-in addresses unioned with explorer-visible wallets) |
 | `/api/referral-link?sponsor=a&origin=` | keyless `?ref=` URL and first-session steps for one sponsor |
 | `/api/referrals?sponsor=a&newcomer=b` | settled and pending referrals attributed from public transfers and optional claim records |
+| `/api/dashboard?address=a&ref=` | public dashboard snapshot: voucher and referral series, leaderboards, miner and slot availability, faucet refill for a looked-up wallet, recent alerts, and a first-session CTA |
 
 ### Referral links
 
@@ -238,6 +244,18 @@ Caveats:
 - A settlement is inferred from Agent vouchers going up, because the miner sends the `settle` call. Vouchers count only for independent miners from block 448,897, so a session paid to a non-qualifying miner never reads as settled.
 - The explorer returns the last 20 transactions and sometimes answers 503. When it does, the check keeps the last known grant and says the data may be stale.
 - The faucet has no per-address status endpoint, so the refill time is an estimate from the last grant seen.
+
+## Dashboard
+
+The **Dashboard** tab is the default view (also served at `/dashboard`). It is public, read-only and keyless: paste a wallet to look up refill status if you want, but nothing asks you to connect or sign.
+
+It shows network-wide Agent vouchers over time, a top-earners board, referrals settled over time, a top-sponsors board, pending vs settled vs rejected counts with reasons (self-referral, prior session, dust), live miner and starter-slot availability with the lowest ready minimum escrow, faucet status, a refill countdown for a looked-up wallet, a recent alerts feed, and a **Get your first voucher** button that opens the `?ref=` first-session flow.
+
+Live voucher and referral series are sampled by this process into `DATA_DIR/dashboard-history.json` (about hourly, last value of each UTC day). They start when this tracker begins sampling, not at genesis. DEMO=1 uses an invented 14-day series. Referral totals are what this tracker has observed, not a lifetime network total.
+
+`GET /api/dashboard?address=&ref=&origin=` returns the same snapshot as JSON.
+
+![Dashboard, dark](docs/screenshots/dashboard-dark.png)
 
 ## Leaderboard
 

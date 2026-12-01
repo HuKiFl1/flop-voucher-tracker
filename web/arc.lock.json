@@ -36,6 +36,13 @@
         "web/src/components/arc/badge/badge.module.css"
       ]
     },
+    "bar-chart": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/bar-chart/bar-chart.tsx",
+        "web/src/components/arc/bar-chart/bar-chart.module.css"
+      ]
+    },
     "button": {
       "tier": "free",
       "files": [
@@ -63,6 +70,13 @@
       "files": [
         "web/src/components/arc/empty-state/empty-state.tsx",
         "web/src/components/arc/empty-state/empty-state.module.css"
+      ]
+    },
+    "line-chart": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/line-chart/line-chart.tsx",
+        "web/src/components/arc/line-chart/line-chart.module.css"
       ]
     },
     "metric-card": {
@@ -98,6 +112,13 @@
       "files": [
         "web/src/components/arc/sortable-data-table/sortable-data-table.tsx",
         "web/src/components/arc/sortable-data-table/sortable-data-table.module.css"
+      ]
+    },
+    "sparkline": {
+      "tier": "free",
+      "files": [
+        "web/src/components/arc/sparkline/sparkline.tsx",
+        "web/src/components/arc/sparkline/sparkline.module.css"
       ]
     },
     "tabs": {
