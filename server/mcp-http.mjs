@@ -9,14 +9,18 @@
 // It is off by default so a local `npm start` stays GET-only. It never signs,
 // claims or spends: the tools are the same read-only tools as the stdio server.
 //
-// A small per-client limiter fronts /mcp and /api/prove, the two routes that
-// make several RPC calls per request, so a public URL cannot be used to hammer
+// A small per-client limiter fronts /mcp and the proof routes (/api/prove,
+// /api/prove-vouchers, /api/prove-claim-basis; the last costs 5 hits because it
+// makes about 5 RPC calls per sample), the routes that make several RPC calls
+// per request, so a public URL cannot be used to hammer
 // the node (which already answers 429 under load). Everything else, and every
 // other method, falls through to the app's own handler untouched.
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createTrackerMcpServer } from "../src/mcp.mjs";
 
 const MAX_BODY_BYTES = 256 * 1024;
+/** Proof routes behind the limiter and what one request costs (limiter hits). */
+const PROOF_ROUTES = { "/api/prove": 1, "/api/prove-vouchers": 1, "/api/prove-claim-basis": 5 };
 
 /** Sliding-window limiter keyed by client. `limit` hits per `windowMs`. */
 export function createLimiter({ limit = 30, windowMs = 60_000, now = () => Date.now(), maxKeys = 5000 } = {}) {
@@ -70,15 +74,19 @@ async function readBody(req) {
 export function attachHostedRoutes(app, opts = {}) {
   const { config, remoteMcp = true, rateLimit = 30, rateWindowMs = 60_000, trustProxy = true, now } = opts;
   const limiter = createLimiter({ limit: rateLimit, windowMs: rateWindowMs, now });
+  // A public instance must not connect to hosts a caller chooses (rpc_url, rpc_urls): it uses its configured nodes only.
+  // ALLOW_USER_RPC_URLS=1 turns that back on.
+  if (remoteMcp && process.env.ALLOW_USER_RPC_URLS !== "1") config.allowUserRpcUrls = false;
   const original = app.server.listeners("request");
   app.server.removeAllListeners("request");
 
   app.server.on("request", async (req, res) => {
     let pathname = "";
     try { pathname = new URL(req.url, "http://local").pathname; } catch { /* fall through */ }
-    const guarded = pathname === "/api/prove" || (remoteMcp && pathname === "/mcp");
-    if (guarded && req.method !== "OPTIONS") {
-      const taken = limiter(`${pathname === "/mcp" ? "mcp" : "prove"}:${clientKey(req, { trustProxy })}`);
+    const cost = PROOF_ROUTES[pathname] ?? (remoteMcp && pathname === "/mcp" ? 1 : 0);
+    if (cost > 0 && req.method !== "OPTIONS") {
+      let taken = { ok: true };
+      for (let i = 0; i < cost && taken.ok; i++) taken = limiter(`${pathname === "/mcp" ? "mcp" : "prove"}:${clientKey(req, { trustProxy })}`);
       if (!taken.ok) return sendJson(res, 429, { error: "rate limited", retry_after_s: taken.retryAfterS }, { "retry-after": String(taken.retryAfterS) });
     }
     if (remoteMcp && pathname === "/mcp") {

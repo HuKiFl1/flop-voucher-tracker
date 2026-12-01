@@ -8,8 +8,9 @@ Intended public URL (the Render default for this Blueprint's service name): **ht
 
 - Dashboard: `/`. Agent docs: `/llms.txt`, `/AGENTS.md`, `/SKILL.md`.
 - HTTP API (GET, keyless, read-only): `/api/head`, `/api/prove?address=`, `/api/overview?address=`, `/api/faucet`, `/api/leaderboard`, and the rest listed in [AGENTS.md](../AGENTS.md).
-- Remote MCP (no install): `POST https://flop-voucher-tracker.onrender.com/mcp`, streamable HTTP, stateless, same read-only tools as the stdio server (including `prove_balance` and `verify_citation`).
+- Remote MCP (no install): `POST https://flop-voucher-tracker.onrender.com/mcp`, streamable HTTP, stateless, same read-only tools as the stdio server (including `prove_balance`, `prove_vouchers`, `verify_citation`, and since 0.9.0 `prove_claim_basis` and `claim_remark`).
 - Health: `/api/health`.
+- Hosted limits (0.9.0): the per-client limiter also fronts `/api/prove-vouchers` and `/api/prove-claim-basis` (a claim-basis proof costs 5 hits), at most `CLAIM_BASIS_MAX_CONCURRENT` (2) claim-basis proofs run at once (HTTP 503 when busy), and the hosted copy refuses caller-supplied RPC urls (`rpc_url`, `rpc_urls`, `?rpc2=`) unless `ALLOW_USER_RPC_URLS=1`. To get two independent sources for claim-basis verification, set `FLOP_CROSS_RPC_URLS` to another operator's public https node.
 
 If it does not answer, the instance is not deployed or is waking up (see limits below). Everything also runs locally: `npx -y github:HuKiFl1/flop-voucher-tracker mcp`.
 

@@ -98,3 +98,32 @@ test("hosting config: render.yaml and Dockerfile carry no secrets, paths or pers
   assert.match(render, /REMOTE_MCP/);
   assert.match(docker, /REMOTE_MCP/);
 });
+
+test("rate limit: a claim-basis proof costs 5 hits; prove-vouchers is guarded too", async () => {
+  await withServer(setup({ rateLimit: 6 }), async (base) => {
+    const h = { "x-forwarded-for": "198.51.100.21" };
+    assert.notEqual((await fetch(`${base}/api/prove-claim-basis?address=bad`, { headers: h })).status, 429); // 5 of 6
+    assert.equal((await fetch(`${base}/api/prove-claim-basis?address=bad`, { headers: h })).status, 429);   // needs 5, 1 left (a refused request keeps what it took)
+    const g = { "x-forwarded-for": "198.51.100.22" };
+    for (let i = 0; i < 6; i++) assert.notEqual((await fetch(`${base}/api/prove-vouchers?address=bad`, { headers: g })).status, 429);
+    assert.equal((await fetch(`${base}/api/prove-vouchers?address=bad`, { headers: g })).status, 429);
+  });
+});
+
+test("remote MCP lists the claim-basis tools and refuses caller-supplied RPC urls (ALLOW_USER_RPC_URLS unset)", async () => {
+  await withServer(setup(), async (base) => {
+    const client = new Client({ name: "t", version: "0" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`)));
+    const names = (await client.listTools()).tools.map((t) => t.name);
+    for (const n of ["prove_claim_basis", "claim_remark", "prove_vouchers"]) assert.ok(names.includes(n), n);
+    const r = await client.callTool({ name: "prove_claim_basis", arguments: { address: DEV.alice, rpc_urls: ["https://rpc-b.synthetic.example"] } });
+    assert.equal(r.isError, true);
+    assert.match(r.content[0].text, /caller-supplied/);
+    const v = await client.callTool({ name: "verify_citation", arguments: { citation: { schema: "x" }, rpc_url: "https://rpc-b.synthetic.example" } });
+    assert.equal(v.isError, true);
+    assert.match(v.content[0].text, /caller-supplied/);
+    const rem = await client.callTool({ name: "claim_remark", arguments: { action: "bind", evm_address: "0x" + "11".repeat(20), evm_chain_id: 998, nonce: 1 } });
+    assert.notEqual(rem.isError, true);
+    await client.close();
+  });
+});
