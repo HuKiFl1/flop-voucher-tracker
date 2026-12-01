@@ -31,7 +31,7 @@ import {
 import { DEMO_DASHBOARD_SEEDS, demoAlertEvents, demoReferralSettledEvents } from "../src/demo-fixtures.mjs";
 import { parseReferralSettledEvents, sponsoredSessionsForWallet, SPONSORED_LIMITS } from "../src/sponsored.mjs";
 import { createHeadReader, dataPathFor, DEFAULT_RPC_URL, DEFAULT_HEAD_CACHE_MS } from "../src/provenance.mjs";
-import { createRpc, citeAccounts, verifyCitation, MAX_ADDRESSES as PROOF_MAX_ADDRESSES } from "../src/chain-proof.mjs";
+import { createRpc, citeAccounts, citeVouchers, verifyCitation, MAX_ADDRESSES as PROOF_MAX_ADDRESSES, MAX_RECEIPTS } from "../src/chain-proof.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const ROOT_DOCS = {
@@ -134,6 +134,21 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     if (invalid.length) throw new Error(`not a valid SS58 address: ${invalid[0].address} (${invalid[0].reason})`);
     if (!valid.length) throw new Error("give at least one SS58 address");
     return citeAccounts(valid, { rpc: chainRpc, now });
+  }
+
+  /**
+   * Proven voucher balances for one address (Assets::Account under every Ledger
+   * instrument, at the finalized head), plus optional pending receipts by
+   * Ledger::Credits id. Throws on bad input or RPC failure.
+   */
+  async function proveVouchers(addressParam = "", { receipts = [] } = {}) {
+    if (config.demo) throw new Error("demo mode: no chain read, so no proof");
+    const { valid, invalid } = parseAddressList(addressParam, { max: 1 });
+    if (invalid.length) throw new Error(`not a valid SS58 address: ${invalid[0].address} (${invalid[0].reason})`);
+    if (valid.length !== 1) throw new Error("give exactly one SS58 address");
+    const list = (Array.isArray(receipts) ? receipts : String(receipts ?? "").split(",")).map((r) => String(r).trim()).filter(Boolean);
+    if (list.length > MAX_RECEIPTS) throw new Error(`at most ${MAX_RECEIPTS} receipt ids`);
+    return citeVouchers(valid[0], { rpc: chainRpc, now, receipts: list });
   }
 
   /** Verifies a citation object; online checks use this app's RPC unless offline. Never throws on a bad citation. */
@@ -876,6 +891,10 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
         try { return send(res, 200, await proveBalances(url.searchParams.get("address") ?? "")); }
         catch (e) { return send(res, /SS58|address/.test(String(e?.message)) ? 400 : 502, { error: String(e?.message ?? e), proof: null }); }
       }
+      if (url.pathname === "/api/prove-vouchers") {
+        try { return send(res, 200, await proveVouchers(url.searchParams.get("address") ?? "", { receipts: url.searchParams.get("receipts") ?? "" })); }
+        catch (e) { return send(res, /SS58|address|receipt/.test(String(e?.message)) ? 400 : 502, { error: String(e?.message ?? e), proof: null }); }
+      }
       if (url.pathname === "/api/head") return send(res, 200, await provenance(url.searchParams.get("tool") || null));
       if (url.pathname === "/api/health") return send(res, 200, { ok: true, samples: history.length });
       if (url.pathname.startsWith("/api/")) return send(res, 404, { error: "not found" });
@@ -918,6 +937,7 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     provenance,
     dataPath,
     proveBalances,
+    proveVouchers,
     verify,
     get fetches() { return { ...fetches }; },
     get alertState() { return alertState; },

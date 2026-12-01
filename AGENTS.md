@@ -64,6 +64,7 @@ flop-voucher-tracker ref <ss58> [--origin <url>]
 flop-voucher-tracker referrals <ss58> [--newcomer <ss58>]
 flop-voucher-tracker sponsored <ss58>
 flop-voucher-tracker prove <ss58>[,<ss58>...]
+flop-voucher-tracker prove-vouchers <ss58> [--receipts <0xid,0xid...>]
 flop-voucher-tracker verify <citation.json|-> [--offline] [--rpc <https url>]
 flop-voucher-tracker mcp [--serve]
 ```
@@ -360,6 +361,7 @@ The dashboard process (`npm start`) is a Node HTTP server: JSON under `/api/*`, 
 | `GET /api/sponsored?address=a` | Counted sponsored sessions from an optional `agentwork.referral-settled/1` log. Fail closed if no log is present |
 | `GET /api/dashboard?address=a&ref=&origin=` | Public dashboard snapshot |
 | `GET /api/prove?address=a,b` | Storage-proof citation of on-chain balances at the finalized block (up to 16 addresses). 400 bad address, 502 RPC failure (`proof: null`) |
+| `GET /api/prove-vouchers?address=a&receipts=0x..,0x..` | Voucher citation for one address at the finalized block (see Voucher proofs). 400 bad address or receipt id, 502 RPC failure (`proof: null`) |
 | `GET /api/head?tool=<name>` | The finalized chain head (with `state_root`) and data path every tool attaches as `provenance` (omit `tool` for the head only) |
 | `GET /api/health` | `{ "ok": true, "samples": <faucet history length> }` |
 
@@ -424,13 +426,14 @@ Or, from a checkout: `"command": "node"`, `"args": ["bin/flop-voucher-tracker-mc
 | `recent_alerts` | `address` (required), `since?` (unix ms or ISO-8601) | Alerts this tracker has already recorded for that wallet. Same source as `GET /api/alerts` |
 | `sponsored_sessions` | `address` (required) | Counted sponsored sessions from an optional `agentwork.referral-settled/1` log. Fail closed if no log is present |
 | `prove_balance` | `address` (required) | **Proven** on-chain balance and nonce: a storage-proof citation at the finalized block (see Storage proofs and finality) |
+| `prove_vouchers` | `address` (required), `receipts?` (up to 64 `Ledger::Credits` ids) | **Proven** voucher balances per leg, holds, network supply and optional pending receipts: a voucher citation at the finalized block (see Voucher proofs) |
 | `verify_citation` | `citation` (object or JSON text, required), `offline?`, `rpc_url?` (https) | Verdict `valid` / `invalid` / `proof_valid_finality_unchecked` / `not_finalized_on_node`, with every check named |
 | `starter_slots` | `address?`, `model?` | Advertised starter sessions and an optional per-wallet choice. Never opens a session |
 | `leaderboard` | `address?`, `limit?` (1–100) | Public ranking by Agent vouchers, observed settled sessions and referrals settled |
 | `referral_link` | `address` (sponsor, required), `origin?` | A keyless `?ref=<sponsor>` URL and the four newcomer steps |
 | `referrals` | `address` (sponsor, required), `newcomer?` | Settled and pending referrals attributed from public transfers |
 
-This release registers all eleven tools. Prefer `check_wallet` for a one-shot view. Each tool returns a JSON text payload with a `provenance` object (see below). Invalid addresses fail without hitting the network.
+This release registers all twelve tools. Prefer `check_wallet` for a one-shot view. Each tool returns a JSON text payload with a `provenance` object (see below). Invalid addresses fail without hitting the network.
 
 ### Provenance (every tool and CLI output)
 
@@ -503,10 +506,36 @@ Every MCP tool result and every CLI JSON output carries a `provenance` object, s
 
 Verdicts: `valid` (terminal), `invalid` (terminal; names the failed check), `proof_valid_finality_unchecked` (offline, or the RPC failed or answered 429; retry), `not_finalized_on_node` (that node is behind; retry or ask another). CLI exit codes: 0 valid, 1 invalid, 3 retry. A verdict is about the cited block only. A citation of block N says nothing about the balance now; to cite now, prove again.
 
-**Unproven (off-chain or indexer data):** voucher totals (the voucher index aggregates `Ledger::Credits`/`Holds`, which are keyed by receipt, so a single storage proof cannot show a per-account total), faucet `/limits` and `/health`, explorer transactions and sessions, miner lists, the leaderboard, stored alert state and local event logs. Each of these sources appears in `provenance.data_path.sources[]` with `proven: false`, `proof: null` and a `proof_reason`. `data_path.proven` is `true` only for `prove_balance` and `verify_citation`.
+**Unproven (off-chain or indexer data):** the voucher index (an indexer's copy of the `Assets::Account` voucher balances; since 0.8.0 `prove_vouchers` proves the same numbers, see Voucher proofs), faucet `/limits` and `/health`, explorer transactions and sessions, miner lists, the leaderboard, stored alert state and local event logs. Each of these sources appears in `provenance.data_path.sources[]` with `proven: false`, `proof: null` and a `proof_reason`. `data_path.proven` is `true` only for `prove_balance`, `prove_vouchers` and `verify_citation`.
 
 **Trust that remains.** Finality is taken from the RPC node you verify against; AlephBFT justifications are not checked by this tool. Decoding assumes the `AccountInfo` layout of the cited `spec_version` (80 bytes: nonce, consumers, providers, sufficients, then free, reserved, frozen, flags as u128).
 
+
+### Voucher proofs (0.8.0)
+
+**What the chain stores.** Vouchers are a Ledger "instrument" per earning leg (`agent`, `miner_inference_fee`, `miner_block_reward`), each minted into the Assets pallet under the same id. So an account's voucher balance is one storage entry, `Assets::Account(instrument, account)`, and it can be proven directly. 0.7.0 said credits are stored only per receipt, which was incomplete: `Ledger::Credits` holds *pending* per-receipt credits (it was empty at the blocks checked for this release), and settled credits are already in the balance.
+
+**Prove:** `prove_vouchers` (MCP), `prove-vouchers <ss58> [--receipts 0xid,0xid]` (CLI) or `GET /api/prove-vouchers?address=&receipts=` returns a voucher citation (`schema: flop-voucher-tracker/voucher-citation@1`) from one `state_getReadProof` at the finalized block. It proves:
+
+| Storage | Why |
+| --- | --- |
+| `Ledger::CounterForInstruments` and every `Ledger::Instruments(id)` | the leg set. Each descriptor must name this chain's genesis, legs must be distinct, and the number listed must equal the proven counter, so no leg can be left out |
+| `Assets::Account(id, account)` per instrument | the account's voucher balance per leg; no entry is **proven absent**, i.e. 0 |
+| `Holder::BalancesOnHold(id, account)` per instrument | vouchers on hold (escrow), reported separately, not added to the balance |
+| `Assets::Asset(id)` per instrument | network supply and holder count per leg |
+| `Ledger::CounterForCredits` | how many pending per-receipt credits exist chain-wide |
+| `Ledger::Credits(id)` per listed receipt (optional, up to 64) | each pending credit: receipt hash, earning event, leg, instrument, beneficiary, units |
+
+`vouchers` in the citation holds the answer: `agent_vouchers`, `legs.<leg>.{balance, balance_vouchers, balance_proof, on_hold, network_supply, network_holders}`, `receipts.{pending_by_leg, credits_in_state, unlisted_credits_in_state, complete}` and `completeness`. Amounts are base units (strings) and 18-decimal vouchers.
+
+**Receipts.** Receipt ids are hints, for example from an indexer's `Ledger::Credited` events. A hint is never trusted: each is proven against the state root. A credit that pays another account, names an instrument that is not proven, claims a leg its instrument does not have, or repeats a receipt hash or earning event already counted is left out of the sum and listed in `hints_rejected` (informational). A hint with no entry is proven absent and counts 0.
+
+**Completeness, stated honestly.**
+- *Balance: complete.* `Assets::Account` is the runtime's own per-account balance, and the instrument set is proven complete by its counter. An indexer cannot leave a credit out of it.
+- *Receipts: complete only when `receipts.complete` is true*, meaning the proven `Ledger::CounterForCredits` equals the number of listed credits proven present (for example 0 and 0). Otherwise `unlisted_credits_in_state` says how many pending credits were not listed. The counter is chain-wide, so the citation cannot say whose they are; an indexer could have omitted some of this account's.
+- *Not covered:* the balance is a snapshot at one finalized block. Vouchers earned and later transferred away, and credits already folded into the balance, are not itemised. That the Assets entry under an instrument id is that instrument's voucher balance follows from the runtime layout (`Assets::Asset` exists under each `Ledger::Instruments` id, owned by the voucher pallet account) and matches the public voucher index to the last digit; it is not a separate proof.
+
+**Verify:** `verify_citation` / `verify` accept voucher citations too. On top of the 0.7.0 checks (header hash, re-derived keys, trie proof, decoded bytes, finality), the verifier re-derives every key from the item's `instrument`, `account_id` and `credit_id` (the address must decode to `account_id`), recomputes `vouchers` from the proven items only, and rejects the citation (`invalid`, with the failed check named, e.g. `vouchers: receipt_owner`, `vouchers: receipt_distinct`, `vouchers: instruments_complete`, `vouchers: summary`) if anything differs. A voucher item under the balance schema, a citation with no `vouchers`, or a best-head citation is rejected by shape.
 
 ### Data path per tool
 
@@ -522,6 +551,7 @@ Verdicts: `valid` (terminal), `invalid` (terminal; names the failed check), `pro
 | `referral_link` | Nothing; built from the arguments | n/a |
 | `referrals` | Explorer account transactions, voucher index, optional claim records file | 60 s, 30 s, file every call |
 | `prove_balance` | **Proven.** `System::Account` + `Timestamp::Now` with `state_getReadProof` at the finalized head (`FLOP_RPC_URL`) | Live on every call, never cached |
+| `prove_vouchers` | **Proven.** `Ledger::Instruments` (+ counter), `Assets::Asset`, `Assets::Account`, `Holder::BalancesOnHold`, `Ledger::CounterForCredits` and any listed `Ledger::Credits` with one `state_getReadProof` at the finalized head; instrument ids are listed with `state_getKeysPaged` and then proven complete | Live on every call, never cached |
 | `verify_citation` | The citation you pass in (offline checks), then the RPC: header by hash, canonical hash, finalized head | Live on every call |
 
 A fresh MCP process has an empty cache, so its first call reads every source live. `GET /api/head?tool=<name>` on the HTTP server returns the same provenance object.
@@ -542,7 +572,7 @@ A fresh MCP process has an empty cache, so its first call reads every source liv
 - **Starter 402.** A live `/pick` of 200 is not a reserved slot. Session open may still return HTTP 402 when that day's starter places are taken; the open is refunded in full at expiry. Ask again immediately before opening, with your own tooling.
 
 - **RPC busy.** The public RPC sometimes answers 429 ("Too many connections") or times out. Tools still answer; `provenance.status` is `stale` (last good head, with its age) or `unknown` (all block fields `null`). Never cite a block from an `unknown` provenance. `prove` fails outright (no citation is better than an unproven one); `verify` keeps its offline result and says `proof_valid_finality_unchecked`, so retry later or pass `--rpc` for another node.
-- **Voucher totals are unproven.** They come from the voucher index, not from one storage key. Cite them with `provenance` (block hash and index lag), and cite balances with `prove_balance` when you need proof.
+- **Voucher totals from `get_vouchers` / `check_wallet` are unproven.** They come from the voucher index. When you need proof, call `prove_vouchers`: the balance per leg is complete; pending receipts are complete only if `receipts.complete` is true.
 
 ## Hosted copy
 

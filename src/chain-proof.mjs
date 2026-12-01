@@ -7,10 +7,13 @@
 // and online re-fetch the header by hash and confirm the block is canonical
 // and finalized on a node of their choosing.
 //
-// What is proven: FLOP balances and account nonce (System::Account) and the
-// block's own timestamp (Timestamp::Now). Everything this tracker reads from
-// indexers (voucher totals, faucet, explorer, miner lists) is NOT proven and
-// is labelled that way; see UNPROVEN_SOURCES.
+// What is proven: FLOP balances and account nonce (System::Account), the
+// block's own timestamp (Timestamp::Now), and (0.8.0) an account's voucher
+// balances per earning leg (Assets::Account under each Ledger instrument, with
+// the instrument set, network supply, holds and pending per-receipt credits;
+// see voucher-proof.mjs). Everything this tracker reads from indexers (the
+// voucher index, faucet, explorer, miner lists) is NOT proven and is labelled
+// that way; see UNPROVEN_SOURCES.
 //
 // Finality: FLOP Testnet authors blocks with BABE and finalizes them with
 // AlephBFT (pallet_aleph), not GRANDPA. This module only ever reads at the
@@ -24,11 +27,16 @@ import { Buffer } from "node:buffer";
 import { blake2_256, blake2_128Concat, twox128, fromHex, toHex } from "./hashing.mjs";
 import { decodeCompact, encodeCompact, proofDb, lookup, ProofError } from "./trie.mjs";
 import { decodeSs58 } from "./ss58.mjs";
+import {
+  VOUCHER_CITATION_SCHEMA, VOUCHER_KINDS, MAX_RECEIPTS, MAX_INSTRUMENTS, PREFIXES as VOUCHER_PREFIXES,
+  voucherItems, summarizeVouchers, idFromSingleMapKey,
+} from "./voucher-proof.mjs";
 
 export const CITATION_SCHEMA = "flop-voucher-tracker/citation@1";
 export const DEFAULT_RPC_URL = "https://testnet.flop.network";
 export const TOKEN_DECIMALS = 18;
 export const MAX_ADDRESSES = 16;
+export { VOUCHER_CITATION_SCHEMA, MAX_RECEIPTS };
 
 export const FINALITY = Object.freeze({
   rule: "finalized-only",
@@ -39,7 +47,7 @@ export const FINALITY = Object.freeze({
 });
 
 export const UNPROVEN_SOURCES = Object.freeze({
-  vouchers: "voucher index (flopmesh /api/vouchers): per-account totals aggregated from Ledger::Credits/Holds, which are keyed by receipt, so one storage proof cannot show a per-account total",
+  vouchers: "voucher index (flopmesh /api/vouchers): an indexer's copy of Assets::Account voucher balances. Use prove_vouchers for the same numbers with a storage proof",
   faucet: "faucet HTTP API (/limits, /health): off-chain service state",
   miners: "miner lists: off-chain HTTP",
   slots: "miner terms, pick probes and session offers: off-chain HTTP",
@@ -131,6 +139,7 @@ const KINDS = {
     decode: decodeAccountInfo,
     storage: "System::Account",
   },
+  ...VOUCHER_KINDS,
 };
 
 function accountItem(address) {
@@ -191,8 +200,23 @@ export async function citeAccounts(addresses, { rpc = createRpc(), now = () => D
   const accounts = list.map(accountItem);
   const items = [{ kind: "timestamp_now", storage: KINDS.timestamp_now.storage, key: TIMESTAMP_NOW_KEY }, ...accounts];
 
+  return readAtFinalized(items, { rpc, now, schema: CITATION_SCHEMA, claim: (n, h) => `Storage values below are the state of finalized block #${n} (${h}).` });
+}
+
+/** The node's finalized head hash; refuses (never falls back to best) if there is none. */
+async function finalizedHead(rpc) {
   const finalized = String(await rpc.call("chain_getFinalizedHead")).toLowerCase();
   if (!HASH_RE.test(finalized)) throw new Error("chain_getFinalizedHead: not a block hash (no finalized head, refusing to cite the best head)");
+  return finalized;
+}
+
+/**
+ * Reads `items` (each with a derived key) with one state_getReadProof at the
+ * finalized head, checks the header hash, and fills value/decoded from the
+ * proof itself. Throws instead of returning anything unverified.
+ */
+async function readAtFinalized(items, { rpc, now, schema, claim, at = null }) {
+  const finalized = at ?? await finalizedHead(rpc);
   const [header, readProof, genesis, runtime] = await rpc.batch([
     ["chain_getHeader", [finalized]],
     ["state_getReadProof", [items.map((i) => i.key), finalized]],
@@ -213,10 +237,10 @@ export async function citeAccounts(addresses, { rpc = createRpc(), now = () => D
     it.value = r.found ? toHex(r.value) : null;
     it.decoded = r.found ? KINDS[it.kind].decode(r.value) : null;
   }
-  const time = items[0].decoded;
+  const time = items.find((i) => i.kind === "timestamp_now")?.decoded;
   return {
-    schema: CITATION_SCHEMA,
-    claim: `Storage values below are the state of finalized block #${block.number} (${hash}).`,
+    schema,
+    claim: claim(block.number, hash),
     chain: {
       genesis_hash: String(genesis).toLowerCase(),
       spec_name: runtime?.specName ?? null,
@@ -230,6 +254,71 @@ export async function citeAccounts(addresses, { rpc = createRpc(), now = () => D
     items,
     proof,
   };
+}
+
+/* ------------------------------ voucher cite ------------------------------ */
+/**
+ * Proves one account's voucher balances at the finalized head:
+ *   Ledger::CounterForInstruments + every Ledger::Instruments entry (the leg
+ *   set, proven complete), Assets::Asset (network supply and holders),
+ *   Assets::Account and Holder::BalancesOnHold for the account under each
+ *   instrument, Ledger::CounterForCredits, and Ledger::Credits for each hinted
+ *   receipt id (optional; e.g. from an indexer's Credited events).
+ * Instrument ids are listed with state_getKeysPaged (unproven), but the
+ * citation only verifies if the proven counter equals the number listed.
+ * Hinted receipts that are another account's, on an unknown instrument, or a
+ * duplicate of one already counted are left out and reported in
+ * hints_rejected; they are never summed.
+ */
+export async function citeVouchers(address, { rpc = createRpc(), now = () => Date.now(), receipts = [] } = {}) {
+  const addr = String(address ?? "").trim();
+  const d = decodeSs58(addr);
+  if (!d.ok) throw new Error(`not a valid SS58 address (${d.reason})`);
+  const hints = [...new Set((receipts ?? []).map((r) => String(r).trim().toLowerCase()).filter(Boolean))];
+  if (hints.length > MAX_RECEIPTS) throw new Error(`at most ${MAX_RECEIPTS} receipt ids per citation`);
+  const badHint = hints.find((h) => !HASH_RE.test(h));
+  if (badHint) throw new Error(`receipt id must be a 0x 32-byte hash: ${badHint.slice(0, 80)}`);
+  const accountId = "0x" + d.publicKey;
+
+  const finalized = await finalizedHead(rpc);
+  const prefix = VOUCHER_PREFIXES.ledgerInstruments;
+  const listedKeys = await rpc.call("state_getKeysPaged", [prefix, MAX_INSTRUMENTS + 1, prefix, finalized]);
+  const instruments = [...new Set((listedKeys ?? []).map((k) => idFromSingleMapKey(prefix, k)).filter(Boolean))].sort();
+  if (!instruments.length) throw new Error("no Ledger instruments listed at the finalized head");
+  if (instruments.length > MAX_INSTRUMENTS) throw new Error(`more than ${MAX_INSTRUMENTS} instruments listed; refusing to cite`);
+
+  const items = [
+    { kind: "timestamp_now", storage: KINDS.timestamp_now.storage, key: TIMESTAMP_NOW_KEY },
+    ...voucherItems({ accountId, address: addr, instruments, receipts: hints }),
+  ];
+  const c = await readAtFinalized(items, {
+    rpc, now, at: finalized, schema: VOUCHER_CITATION_SCHEMA,
+    claim: (n, h) => `Voucher balances of ${addr} in the state of finalized block #${n} (${h}).`,
+  });
+
+  // Drop hints that would make the sum wrong, keep the reason.
+  const hints_rejected = [];
+  for (;;) {
+    const s = summarizeVouchers(c.items.map((i) => ({ ...i, found: i.value !== null })), { genesis: c.chain.genesis_hash });
+    if (s.ok) { c.vouchers = s.vouchers; break; }
+    const m = /^credit (0x[0-9a-f]{64})|^receipt (0x[0-9a-f]{64})|^earning event/.exec(s.error);
+    let idx = -1;
+    if (m?.[1]) idx = c.items.findIndex((i) => i.kind === "ledger_credit" && i.credit_id === m[1]);
+    else if (s.check === "receipt_distinct") {
+      // the later of two credits with the same receipt / earning event
+      const seen = new Set();
+      idx = c.items.findIndex((i) => {
+        if (i.kind !== "ledger_credit" || i.value === null) return false;
+        const k1 = "r" + i.decoded.receipt, k2 = `e${i.decoded.event.chain}/${i.decoded.event.block}/${i.decoded.event.index}`;
+        const dup = seen.has(k1) || seen.has(k2); seen.add(k1); seen.add(k2); return dup;
+      });
+    }
+    if (idx < 0) throw new Error(`voucher state does not check out: ${s.check}: ${s.error}`);
+    hints_rejected.push({ credit_id: c.items[idx].credit_id, reason: s.check, detail: s.error });
+    c.items.splice(idx, 1);
+  }
+  c.hints_rejected = hints_rejected;
+  return c;
 }
 
 /* ------------------------------- verifying ------------------------------- */
@@ -249,6 +338,7 @@ export async function citeAccounts(addresses, { rpc = createRpc(), now = () => D
  */
 export async function verifyCitation(citation, { rpc = null, offline = false } = {}) {
   const checks = [];
+  const extraOut = {};
   const check = (name, ok, detail = null) => { checks.push({ name, ok: !!ok, ...(detail ? { detail } : {}) }); return !!ok; };
   const done = (verdict, extra = {}) => ({
     valid: verdict === "valid",
@@ -256,6 +346,7 @@ export async function verifyCitation(citation, { rpc = null, offline = false } =
     terminal: verdict === "valid" || verdict === "invalid",
     as_of: citation?.block ? { block_number: citation.block.number ?? null, block_hash: citation.block.hash ?? null, block_time: citation.block.time ?? null } : null,
     checks,
+    ...extraOut,
     note: "About the cited block only. It says nothing about the state now; prove again to cite the current state.",
     ...extra,
   });
@@ -280,7 +371,7 @@ export async function verifyCitation(citation, { rpc = null, offline = false } =
     const label = `items[${i}] ${it.kind}${it.address ? ` ${it.address}` : ""}`;
     const spec = KINDS[it.kind];
     if (!check(`${label}: kind`, !!spec, spec ? null : `unknown item kind ${it.kind}`)) return done("invalid");
-    if (it.kind === "system_account") {
+    if (it.kind === "system_account" || it.account_id !== undefined) {
       const d = decodeSs58(String(it.address ?? ""));
       const ok = d.ok && "0x" + d.publicKey === String(it.account_id).toLowerCase();
       if (!check(`${label}: address`, ok, ok ? null : "address does not decode to account_id")) return done("invalid");
@@ -300,13 +391,24 @@ export async function verifyCitation(citation, { rpc = null, offline = false } =
     let decoded = null;
     try { decoded = r.found ? spec.decode(r.value) : null; } catch (e) { check(`${label}: decode`, false, e.message); return done("invalid"); }
     if (!check(`${label}: decoded`, sameJson(decoded, it.decoded), sameJson(decoded, it.decoded) ? null : "decoded fields do not match the proven value")) return done("invalid");
-    items.push({ kind: it.kind, storage: spec.storage, ...(it.address ? { address: it.address } : {}), found: r.found, decoded });
+    const ids = {};
+    for (const f of ["instrument", "account_id", "credit_id"]) if (it[f] !== undefined) ids[f] = String(it[f]).toLowerCase();
+    items.push({ kind: it.kind, storage: spec.storage, ...(it.address ? { address: it.address } : {}), ...ids, found: r.found, decoded });
   }
   // block.time is only trusted when it is the proven Timestamp::Now of that block.
   const ts = items.find((x) => x.kind === "timestamp_now");
   if (b.time != null) {
     const ok = ts?.found === true && ts.decoded?.iso === b.time;
     if (!check("block_time", ok, ok ? null : ts ? `proven Timestamp::Now is ${ts.decoded?.iso ?? "absent"}` : "block.time given without a Timestamp::Now item")) return done("invalid", { items });
+  }
+
+  // 3b. Voucher citations: the summary is recomputed from the proven items only.
+  if (citation.schema === VOUCHER_CITATION_SCHEMA) {
+    const s = summarizeVouchers(items, { genesis: citation.chain.genesis_hash });
+    if (!check(`vouchers: ${s.ok ? "summary" : s.check}`, s.ok, s.ok ? null : s.error)) return done("invalid", { items });
+    const same = sameJson(s.vouchers, citation.vouchers);
+    if (!check("vouchers: summary", same, same ? `agent ${s.vouchers.agent_vouchers ?? "n/a"} vouchers; receipts ${s.vouchers.receipts.complete ? "complete" : "partial"}` : "the vouchers summary does not match what the proven items add up to")) return done("invalid", { items });
+    extraOut.vouchers = s.vouchers;
   }
 
   // 4. Online: the cited block exists on a node, is canonical and finalized.
@@ -353,7 +455,7 @@ export async function verifyCitation(citation, { rpc = null, offline = false } =
 
 function shapeError(c) {
   if (!c || typeof c !== "object") return "citation is not an object";
-  if (c.schema !== CITATION_SCHEMA) return `schema must be ${CITATION_SCHEMA}`;
+  if (c.schema !== CITATION_SCHEMA && c.schema !== VOUCHER_CITATION_SCHEMA) return `schema must be ${CITATION_SCHEMA} or ${VOUCHER_CITATION_SCHEMA}`;
   const b = c.block;
   if (!b || typeof b !== "object") return "missing block";
   for (const k of ["hash", "parent_hash", "state_root", "extrinsics_root"]) if (!HASH_RE.test(String(b[k]))) return `block.${k} must be a lowercase 0x hash`;
@@ -361,7 +463,10 @@ function shapeError(c) {
   if (!Array.isArray(b.digest_logs) || !b.digest_logs.every((l) => HEX_RE.test(String(l)))) return "block.digest_logs must be lowercase hex";
   if (!c.chain || !HASH_RE.test(String(c.chain.genesis_hash))) return "chain.genesis_hash must be a lowercase 0x hash";
   if (c.finality?.head !== "finalized") return "only finalized-head citations are accepted";
-  if (!Array.isArray(c.items) || c.items.length === 0 || c.items.length > MAX_ADDRESSES + 1) return "items must be a non-empty array";
+  const maxItems = c.schema === VOUCHER_CITATION_SCHEMA ? 2 + 4 * MAX_INSTRUMENTS + 1 + MAX_RECEIPTS : MAX_ADDRESSES + 1;
+  if (!Array.isArray(c.items) || c.items.length === 0 || c.items.length > maxItems) return "items must be a non-empty array";
+  if (c.schema === VOUCHER_CITATION_SCHEMA && (!c.vouchers || typeof c.vouchers !== "object")) return "voucher citation has no vouchers summary";
+  if (c.schema === CITATION_SCHEMA && c.items.some((it) => it && VOUCHER_KINDS[it.kind])) return "voucher items need the voucher citation schema";
   for (const it of c.items) {
     if (!it || typeof it !== "object") return "item is not an object";
     if (it.value !== null && !HEX_RE.test(String(it.value))) return "item.value must be lowercase hex or null";

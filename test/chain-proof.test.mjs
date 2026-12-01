@@ -242,7 +242,8 @@ test("every off-chain source is labelled unproven with a reason", () => {
     if (spec.kind === "chain") continue;
     assert.ok(UNPROVEN_SOURCES[name], `${name} has an unproven reason`);
   }
-  assert.match(UNPROVEN_SOURCES.vouchers, /cannot show a per-account total/);
+  assert.match(UNPROVEN_SOURCES.vouchers, /indexer's copy of Assets::Account/);
+  assert.match(UNPROVEN_SOURCES.vouchers, /prove_vouchers/);
 });
 
 /* ---------------------------------- CLI ---------------------------------- */

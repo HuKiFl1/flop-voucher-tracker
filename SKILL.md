@@ -114,7 +114,9 @@ Only finalized heads are read: FLOP Testnet finalizes with AlephBFT (not GRANDPA
 
 A block hash alone does not prove what was read. For a balance you need to prove, call `prove_balance` (or `npx -y github:HuKiFl1/flop-voucher-tracker prove <ss58> > citation.json`). It returns a citation with the header, `state_root`, storage keys, values and the `state_getReadProof` nodes for `System::Account` and `Timestamp::Now`. Anyone can check it with `verify_citation` (or `verify citation.json`): `valid` and `invalid` are final; `proof_valid_finality_unchecked` and `not_finalized_on_node` mean retry. The verdict is about that block only, not the balance now.
 
-Voucher totals, faucet, explorer and miner data are **unproven** indexer or off-chain data: `provenance.data_path.sources[]` says `proven: false` with a `proof_reason`. Say so when you cite them.
+For vouchers you need to prove, call `prove_vouchers` (or `prove-vouchers <ss58> > vouchers.json`). It proves the account's voucher balance under every Ledger instrument (`Assets::Account`, per leg: agent, miner fee, block reward), holds, network supply, and the instrument set against its on-chain counter, so the **balance is complete**. Pass `receipts` (pending `Ledger::Credits` ids, e.g. from an indexer) to prove pending credits one by one; each must pay this account and is counted once. Say receipts are complete only when `vouchers.receipts.complete` is true; otherwise report `unlisted_credits_in_state`. `verify_citation` recomputes the summary from the proven items.
+
+Voucher totals from `get_vouchers` / `check_wallet`, and faucet, explorer and miner data, are **unproven** indexer or off-chain data: `provenance.data_path.sources[]` says `proven: false` with a `proof_reason`. Say so when you cite them.
 
 ## Safety
 

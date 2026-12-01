@@ -236,7 +236,8 @@ test("MCP server info and instructions stay keyless and read-only", async () => 
   await withClient({ app, config: cfg, optional: {} }, async ({ client }) => {
     // initialize already ran; inspect the negotiated server info via list
     const listed = await client.listTools();
-    assert.equal(listed.tools.length, 11);
+    assert.equal(listed.tools.length, 12);
+    assert.ok(listed.tools.some((t) => t.name === "prove_vouchers"));
     assert.ok(listed.tools.some((t) => t.name === "starter_slots"));
     assert.ok(listed.tools.some((t) => t.name === "leaderboard"));
     assert.ok(listed.tools.some((t) => t.name === "referral_link"));

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.0
+
+- Voucher proofs. New MCP tool `prove_vouchers`, CLI `prove-vouchers <ss58> [--receipts 0xid,...]` and `GET /api/prove-vouchers?address=&receipts=` return a voucher citation (`flop-voucher-tracker/voucher-citation@1`) from one `state_getReadProof` at the finalized block. Voucher totals are no longer only "unproven" indexer data.
+- Corrects the 0.7.0 storage note. Vouchers are Ledger instruments (one per leg: agent, miner inference fee, miner block reward) minted into the Assets pallet under the same id, so `Assets::Account(instrument, account)` is the per-account balance and one storage entry per leg proves it. `Ledger::Credits` holds only pending per-receipt credits (empty at the blocks checked).
+- What is proven: `Ledger::CounterForInstruments` and every `Ledger::Instruments` descriptor (this chain's genesis, distinct legs, count must equal the counter, so no leg can be dropped), `Assets::Account` and `Holder::BalancesOnHold` per leg (absent = proven 0), `Assets::Asset` supply and holders, `Ledger::CounterForCredits`, and each listed `Ledger::Credits` entry.
+- Completeness is stated, not assumed. The balance is complete. Listed receipts are proven one by one; `receipts.complete` is true only when the proven chain-wide credit counter equals the listed credits present, otherwise `unlisted_credits_in_state` says how many were not listed (an indexer could omit some).
+- Receipt hints are never trusted. Another account's credit, an unknown instrument, a leg that does not match its instrument, or a receipt hash / earning event already counted is left out of the sum (`hints_rejected`); a citation that counts one anyway is `invalid` (`vouchers: receipt_owner`, `receipt_leg`, `receipt_distinct`).
+- `verify` / `verify_citation` accept voucher citations: keys re-derived from `instrument`, `account_id` and `credit_id`, the address must decode to `account_id`, and the `vouchers` summary is recomputed from proven items and must match exactly. Voucher items under the balance schema, a missing summary, or a best-head citation are rejected.
+- Tests: a real finalized-block voucher capture for the public faucet signer, and a synthetic chain (public dev keys, made-up genesis, a test-only trie builder) covering tampered receipts and balances, wrong owner, duplicate receipts and credit ids, omitted receipts and legs, leg mismatch, other-genesis instruments, forks, lagging nodes, no finalized head and RPC 429s.
+- Still read-only and keyless; no new dependencies.
+
 ## 0.7.0
 
 - Storage-proof citations. New MCP tool `prove_balance`, CLI `prove <ss58,...>` and `GET /api/prove?address=` read `System::Account` (free, reserved, frozen, nonce) and `Timestamp::Now` with `state_getReadProof` at the finalized block and return a self-contained citation: header fields, `state_root`, storage keys, values, decoded fields and proof nodes. Values come out of the proof itself, and the proof is checked against the header's state root before anything is returned. Accounts with no entry are proven absent.

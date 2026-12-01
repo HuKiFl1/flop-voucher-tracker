@@ -178,6 +178,7 @@ export const SOURCE_SPECS = {
   referralEvents: { kind: "file", what: "agentwork.referral-settled/1 event log (REFERRAL_EVENTS or DATA_DIR/referral-settled.json), re-read every call" },
   claims: { kind: "file", what: "optional referral claim records (REFERRAL_CLAIMS), re-read every call" },
   chainProof: { kind: "chain", what: "System::Account and Timestamp::Now with a storage proof (state_getReadProof) at the finalized head, checked against the header's state_root before it is returned", configKey: "rpcUrl" },
+  voucherProof: { kind: "chain", what: "Ledger::Instruments (+ counter), Assets::Asset, Assets::Account, Holder::BalancesOnHold, Ledger::CounterForCredits and any listed Ledger::Credits entries, with one storage proof (state_getReadProof) at the finalized head, checked against the header's state_root before it is returned", configKey: "rpcUrl" },
   citationCheck: { kind: "chain", what: "the citation you pass in, checked offline (header hash, trie proof) and then against the RPC (header by hash, canonical hash, finalized head)", configKey: "rpcUrl" },
 };
 
@@ -192,6 +193,7 @@ export const TOOL_DATA_PATHS = {
   referral_link: [],
   referrals: ["txs", "vouchers", "claims"],
   prove_balance: ["chainProof"],
+  prove_vouchers: ["voucherProof"],
   verify_citation: ["citationCheck"],
   // CLI-only commands.
   alerts: ["alertState", "faucet", "vouchers", "txs"],
@@ -202,7 +204,8 @@ export const TOOL_NOTES = {
   recent_alerts: "Stored events only. They appear after an alert pass (server ALERT_POLL_MS, default 300 s, or an `alerts` cron run).",
   sponsored_sessions: "No network. The event log is re-read on every call; fail closed when missing or malformed.",
   referral_link: "No network; built from the arguments.",
-  prove_balance: "Proven: the balance fields and nonce come out of a storage proof against the finalized block's state root. Voucher totals are not part of this proof.",
+  prove_balance: "Proven: the balance fields and nonce come out of a storage proof against the finalized block's state root. For vouchers use prove_vouchers.",
+  prove_vouchers: "Proven: per-leg voucher balances (Assets::Account) at the finalized block, complete over the proven instrument set. Listed receipts are proven one by one; receipts.complete says whether every pending credit in state was listed.",
   verify_citation: "The verdict is about the cited block only, never the current state.",
 };
 

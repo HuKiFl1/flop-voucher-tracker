@@ -66,7 +66,7 @@ export function parseSince(since) {
 
 export const CORE_TOOL_NAMES = ["check_wallet", "get_vouchers", "refill_status", "recent_alerts", "sponsored_sessions"];
 /** Storage-proof tools (0.7.0): registered when the app exposes proveBalances() and verify(). */
-export const PROOF_TOOL_NAMES = ["prove_balance", "verify_citation"];
+export const PROOF_TOOL_NAMES = ["prove_balance", "prove_vouchers", "verify_citation"];
 
 /**
  * Optional sibling modules, loaded only if present. Expected (any one export is enough):
@@ -322,7 +322,7 @@ function registerProof(server, app) {
   if (typeof app?.proveBalances !== "function" || typeof app?.verify !== "function") return [];
   server.registerTool("prove_balance", {
     title: "Prove balance",
-    description: "On-chain FLOP balance (free, reserved, frozen) and nonce for one SS58 address, read from System::Account with a Substrate storage proof at the FINALIZED block (AlephBFT finality, reorg depth 0). Returns a self-contained citation: block header, state_root, storage keys, values and proof nodes, already checked against the state root. Voucher totals are indexer data and are not part of the proof. Read-only; keyless.",
+    description: "On-chain FLOP balance (free, reserved, frozen) and nonce for one SS58 address, read from System::Account with a Substrate storage proof at the FINALIZED block (AlephBFT finality, reorg depth 0). Returns a self-contained citation: block header, state_root, storage keys, values and proof nodes, already checked against the state root. For voucher balances with a proof, use prove_vouchers. Read-only; keyless.",
     inputSchema: { address: z.string().describe("SS58 wallet address") },
     annotations: READ_ONLY,
   }, async ({ address }) => {
@@ -331,9 +331,24 @@ function registerProof(server, app) {
     return answer(app, "prove_balance", async () => ({ citation: await app.proveBalances(a.address) }));
   });
 
+  const vouchersOn = typeof app?.proveVouchers === "function";
+  if (vouchersOn) server.registerTool("prove_vouchers", {
+    title: "Prove vouchers",
+    description: "Voucher balances for one SS58 address with a Substrate storage proof at the FINALIZED block (AlephBFT, reorg depth 0). Proves Assets::Account(instrument, account) for every Ledger instrument (agent, miner_inference_fee, miner_block_reward), the instrument set against Ledger::CounterForInstruments (so no leg can be left out), network supply and holder counts (Assets::Asset), vouchers on hold (Holder::BalancesOnHold), and Ledger::CounterForCredits. Optional `receipts`: Ledger::Credits ids (pending per-receipt credits, e.g. from Credited events in an indexer); each is proven, must pay this account, is counted once, and receipts.complete says whether any pending credit in state was left out. Returns a voucher citation that verify_citation checks offline. Read-only; keyless.",
+    inputSchema: {
+      address: z.string().describe("SS58 wallet address"),
+      receipts: z.array(z.string()).max(64).optional().describe("Optional Ledger::Credits ids (0x 32-byte hashes) to prove and sum as pending credits"),
+    },
+    annotations: READ_ONLY,
+  }, async ({ address, receipts }) => {
+    const a = requireAddress(address);
+    if (!a.ok) return fail(a.error, { address: a.address });
+    return answer(app, "prove_vouchers", async () => ({ citation: await app.proveVouchers(a.address, { receipts: receipts ?? [] }) }));
+  });
+
   server.registerTool("verify_citation", {
     title: "Verify citation",
-    description: "Checks a storage-proof citation (from prove_balance, the `prove` CLI or GET /api/prove). Offline: the header fields must hash to block.hash, each storage key is re-derived, and the proof must give each value under block.state_root. Online (unless offline=true): re-fetches the header by hash and confirms genesis, the canonical hash at that height, and that the block is finalized. Verdict: valid | invalid | proof_valid_finality_unchecked | not_finalized_on_node. The answer is about the cited block, never the current state. Read-only.",
+    description: "Checks a storage-proof citation (from prove_balance / prove_vouchers, the `prove` / `prove-vouchers` CLI, or GET /api/prove / /api/prove-vouchers). For voucher citations it also recomputes the voucher summary from the proven items: the instrument set must be complete, each receipt must pay the cited account and be counted once, and the summary must match exactly. Offline: the header fields must hash to block.hash, each storage key is re-derived, and the proof must give each value under block.state_root. Online (unless offline=true): re-fetches the header by hash and confirms genesis, the canonical hash at that height, and that the block is finalized. Verdict: valid | invalid | proof_valid_finality_unchecked | not_finalized_on_node. The answer is about the cited block, never the current state. Read-only.",
     inputSchema: {
       citation: z.union([z.string(), z.record(z.string(), z.any())]).describe("The citation object, or its JSON text"),
       offline: z.boolean().optional().describe("Skip the RPC checks (finality stays unchecked)"),
@@ -346,7 +361,7 @@ function registerProof(server, app) {
     if (rpc_url && !/^https:\/\//.test(rpc_url)) return fail("rpc_url must be https");
     return answer(app, "verify_citation", () => app.verify(c.citation, { offline: offline === true, rpcUrl: rpc_url ?? null }));
   });
-  return [...PROOF_TOOL_NAMES];
+  return PROOF_TOOL_NAMES.filter((n) => n !== "prove_vouchers" || vouchersOn);
 }
 
 function clipLeaderboard(board, limit) {

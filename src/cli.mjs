@@ -10,6 +10,8 @@
 // flop-voucher-tracker referrals     <ss58>      — settled and pending referrals for a sponsor.
 // flop-voucher-tracker sponsored     <ss58>      — counted sponsored sessions (agentwork.referral-settled/1; fail closed).
 // flop-voucher-tracker prove       <ss58,...>   — on-chain balances with a storage proof at the finalized block (a citation).
+// flop-voucher-tracker prove-vouchers <ss58> [--receipts <id,id>] — voucher balances per leg with a storage proof
+//   at the finalized block (a voucher citation); optional pending receipts by Ledger::Credits id.
 // flop-voucher-tracker verify      <file|->     — check a citation: header hash + trie proof, then finality over RPC.
 //   --offline skips the RPC; --rpc <https url> checks finality against another node.
 //   Exit codes: 0 valid, 1 invalid, 3 proof valid but finality unchecked / not yet finalized on that node.
@@ -32,6 +34,7 @@ const usage = () => {
     "  flop-voucher-tracker referrals <ss58> [--newcomer <ss58>]",
     "  flop-voucher-tracker sponsored <ss58>",
     "  flop-voucher-tracker prove <ss58>[,<ss58>...]",
+    "  flop-voucher-tracker prove-vouchers <ss58> [--receipts <0xid,0xid...>]",
     "  flop-voucher-tracker verify <citation.json|-> [--offline] [--rpc <https url>]",
     "  flop-voucher-tracker mcp [--serve]",
     "",
@@ -40,6 +43,7 @@ const usage = () => {
     "  LEADERBOARD_ADDRESSES  optional extra opt-in list for the leaderboard",
     "  TRACKER_ORIGIN         public origin used by `ref` (default http://127.0.0.1:8787)",
     "  prove     storage proof of System::Account at the FINALIZED head (AlephBFT, reorg depth 0)",
+    "  prove-vouchers  storage proof of the account's voucher balance under every Ledger instrument (instrument set proven complete)",
     "  verify    exit 0 valid, 1 invalid, 3 proof valid but finality unchecked or not finalized on that node",
     "  mcp       stdio MCP server (read-only). Prints help on a terminal; pass --serve to force stdio.",
   ].join("\n"));
@@ -53,7 +57,7 @@ if (cmd === "mcp") {
   // Stdio serve must keep this process alive; exiting here would close the server.
   if (out.mode !== "serve") process.exit(0);
 } else {
-  const KNOWN = new Set(["alerts", "check", "starter-slots", "slots", "leaderboard", "ref", "referrals", "sponsored", "prove", "verify"]);
+  const KNOWN = new Set(["alerts", "check", "starter-slots", "slots", "leaderboard", "ref", "referrals", "sponsored", "prove", "prove-vouchers", "verify"]);
   const sub = KNOWN.has(cmd) ? (cmd === "slots" ? "starter-slots" : cmd) : "check";
   const args = sub === cmd || cmd === "slots" ? rest : [cmd, ...rest];
 
@@ -61,8 +65,8 @@ if (cmd === "mcp") {
     const i = args.indexOf(name);
     return i >= 0 ? args[i + 1] : null;
   }
-  const addresses = args.filter((a) => !a.startsWith("--") && a !== flag("--model") && a !== flag("--origin") && a !== flag("--newcomer") && a !== flag("--rpc")).join(",");
-  if ((sub === "check" || sub === "alerts" || sub === "ref" || sub === "referrals" || sub === "sponsored" || sub === "prove" || sub === "verify") && !addresses) { usage(); process.exit(2); }
+  const addresses = args.filter((a) => !a.startsWith("--") && a !== flag("--model") && a !== flag("--origin") && a !== flag("--newcomer") && a !== flag("--rpc") && a !== flag("--receipts")).join(",");
+  if ((sub === "check" || sub === "alerts" || sub === "ref" || sub === "referrals" || sub === "sponsored" || sub === "prove" || sub === "prove-vouchers" || sub === "verify") && !addresses) { usage(); process.exit(2); }
 
   const base = defaultConfig();
   if (sub === "prove") {
@@ -73,6 +77,15 @@ if (cmd === "mcp") {
     } catch (e) {
       console.log(JSON.stringify({ error: String(e?.message ?? e), proof: null }, null, 2));
       process.exit(/SS58|address/.test(String(e?.message)) ? 2 : 1);
+    }
+  } else if (sub === "prove-vouchers") {
+    const app = createApp({ ...base, pollMs: 0 });
+    try {
+      const citation = await app.proveVouchers(addresses, { receipts: flag("--receipts") ?? "" });
+      console.log(JSON.stringify(citation, null, 2));
+    } catch (e) {
+      console.log(JSON.stringify({ error: String(e?.message ?? e), proof: null }, null, 2));
+      process.exit(/SS58|address|receipt/.test(String(e?.message)) ? 2 : 1);
     }
   } else if (sub === "verify") {
     const { readFileSync } = await import("node:fs");
