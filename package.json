@@ -1,7 +1,7 @@
 {
   "name": "flop-voucher-tracker",
-  "version": "0.6.1",
-  "description": "Read-only tracker for FLOP Testnet Agent vouchers: a public dashboard, per-wallet tracking, a voucher leaderboard, faucet health, stuck-claim reports, starter-session discovery, referral links and attribution, sponsored-session events, and nudges to spend idle grants on independent miners. Includes a keyless stdio MCP server (check_wallet and other read-only tools).",
+  "version": "0.7.0",
+  "description": "Read-only tracker for FLOP Testnet Agent vouchers: a public dashboard, per-wallet tracking, a voucher leaderboard, faucet health, stuck-claim reports, starter-session discovery, referral links and attribution, sponsored-session events, and nudges to spend idle grants on independent miners. Includes a keyless stdio MCP server (check_wallet and other read-only tools) and storage-proof citations for on-chain balances (prove_balance, verify_citation), read only at the AlephBFT-finalized head.",
   "license": "MIT",
   "author": "HuKiFl1",
   "type": "module",
@@ -13,7 +13,9 @@
     "inference",
     "agents",
     "arc-ui",
-    "mcp"
+    "mcp",
+    "storage-proof",
+    "substrate"
   ],
   "engines": {
     "node": ">=22"
@@ -37,7 +39,9 @@
     "screenshots": "node scripts/screenshots.mjs",
     "slots": "node src/cli.mjs starter-slots",
     "ref": "node src/cli.mjs ref",
-    "sponsored": "node src/cli.mjs sponsored"
+    "sponsored": "node src/cli.mjs sponsored",
+    "prove": "node src/cli.mjs prove",
+    "verify": "node src/cli.mjs verify"
   },
   "devDependencies": {
     "@fontsource-variable/geist": "^5.3.0",

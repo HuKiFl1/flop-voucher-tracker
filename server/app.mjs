@@ -31,6 +31,7 @@ import {
 import { DEMO_DASHBOARD_SEEDS, demoAlertEvents, demoReferralSettledEvents } from "../src/demo-fixtures.mjs";
 import { parseReferralSettledEvents, sponsoredSessionsForWallet, SPONSORED_LIMITS } from "../src/sponsored.mjs";
 import { createHeadReader, dataPathFor, DEFAULT_RPC_URL, DEFAULT_HEAD_CACHE_MS } from "../src/provenance.mjs";
+import { createRpc, citeAccounts, verifyCitation, MAX_ADDRESSES as PROOF_MAX_ADDRESSES } from "../src/chain-proof.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const ROOT_DOCS = {
@@ -120,6 +121,25 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
   /** Where a tool's payload came from, with the last good fetch per upstream. No network. */
   function dataPath(tool) {
     return dataPathFor(tool, { config, fetches, now: now() });
+  }
+
+  // Storage proofs (0.7.0). Always the finalized head; never cached, so each
+  // citation is a fresh read pinned to one block.
+  const chainRpc = createRpc({ rpcUrl: config.rpcUrl ?? DEFAULT_RPC_URL, fetchImpl, timeoutMs: Math.max(config.rpcTimeoutMs ?? 5_000, 10_000) });
+
+  /** Proven System::Account balances for up to 16 addresses, as one citation. Throws on bad input or RPC failure. */
+  async function proveBalances(addressParam = "") {
+    if (config.demo) throw new Error("demo mode: no chain read, so no proof");
+    const { valid, invalid } = parseAddressList(addressParam, { max: PROOF_MAX_ADDRESSES });
+    if (invalid.length) throw new Error(`not a valid SS58 address: ${invalid[0].address} (${invalid[0].reason})`);
+    if (!valid.length) throw new Error("give at least one SS58 address");
+    return citeAccounts(valid, { rpc: chainRpc, now });
+  }
+
+  /** Verifies a citation object; online checks use this app's RPC unless offline. Never throws on a bad citation. */
+  async function verify(citation, { offline = false, rpcUrl = null } = {}) {
+    const rpc = offline ? null : rpcUrl ? createRpc({ rpcUrl, fetchImpl, timeoutMs: 10_000 }) : chainRpc;
+    return verifyCitation(citation, { rpc, offline });
   }
 
   const historyFile = join(config.dataDir, "faucet-history.json");
@@ -852,6 +872,10 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
           origin: url.searchParams.get("origin") || undefined,
         }));
       }
+      if (url.pathname === "/api/prove") {
+        try { return send(res, 200, await proveBalances(url.searchParams.get("address") ?? "")); }
+        catch (e) { return send(res, /SS58|address/.test(String(e?.message)) ? 400 : 502, { error: String(e?.message ?? e), proof: null }); }
+      }
       if (url.pathname === "/api/head") return send(res, 200, await provenance(url.searchParams.get("tool") || null));
       if (url.pathname === "/api/health") return send(res, 200, { ok: true, samples: history.length });
       if (url.pathname.startsWith("/api/")) return send(res, 404, { error: "not found" });
@@ -893,6 +917,8 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     dashboard,
     provenance,
     dataPath,
+    proveBalances,
+    verify,
     get fetches() { return { ...fetches }; },
     get alertState() { return alertState; },
     get history() { return history; },

@@ -99,9 +99,18 @@ Or call the MCP tool `sponsored_sessions`. This reads an optional `agentwork.ref
 
 ## 6. Cite what you read (provenance)
 
-Every MCP tool result and CLI JSON output has a `provenance` object: `block_number`, `block_hash` and `block_time` of the chain head (finalized when the node offers it; `head` says `finalized` or `best`), `read_at`, `source` (`live-rpc`, `cache` with `cache_age_s` and `refresh_interval_s`, or `none`), `status`, and `rpc` (default `https://testnet.flop.network`). When you report a verdict, cite `block_hash` and `read_at` so it can be rerun. If `status` is `stale` or `unknown`, say so and do not cite a block; the tracker never invents one.
+Every MCP tool result and CLI JSON output has a `provenance` object: `block_number`, `block_hash` and `block_time` of the chain head (always the finalized head; `head` is `finalized`), its `state_root`, `read_at`, `source` (`live-rpc`, `cache` with `cache_age_s` and `refresh_interval_s`, or `none`), `status`, and `rpc` (default `https://testnet.flop.network`). When you report a verdict, cite `block_hash` and `read_at` so it can be rerun. If `status` is `stale` or `unknown`, say so and do not cite a block; the tracker never invents one.
 
 `provenance.data_path` says where the payload came from, because the payload is not read from the RPC: `refill_status` uses the stored alert snapshot for a watched wallet (refreshed every `ALERT_POLL_MS`, 300 s, by a polling server; the stdio MCP server never polls) and a live faucet + voucher index + explorer preview otherwise (cached 15 s / 30 s / 60 s). `sponsored_sessions` re-reads a local event log on every call and makes no network calls. AGENTS.md has the table for every tool.
+
+
+## 7. Prove a balance and verify a citation
+
+Only finalized heads are read: FLOP Testnet finalizes with AlephBFT (not GRANDPA), so the reorg depth assumed is 0, and there is no best-head fallback. `provenance.state_root` is bound to `block_hash` by hashing the header locally.
+
+A block hash alone does not prove what was read. For a balance you need to prove, call `prove_balance` (or `npx -y github:HuKiFl1/flop-voucher-tracker prove <ss58> > citation.json`). It returns a citation with the header, `state_root`, storage keys, values and the `state_getReadProof` nodes for `System::Account` and `Timestamp::Now`. Anyone can check it with `verify_citation` (or `verify citation.json`): `valid` and `invalid` are final; `proof_valid_finality_unchecked` and `not_finalized_on_node` mean retry. The verdict is about that block only, not the balance now.
+
+Voucher totals, faucet, explorer and miner data are **unproven** indexer or off-chain data: `provenance.data_path.sources[]` says `proven: false` with a `proof_reason`. Say so when you cite them.
 
 ## Safety
 

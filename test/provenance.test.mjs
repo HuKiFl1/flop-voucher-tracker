@@ -10,41 +10,20 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createApp, defaultConfig } from "../server/app.mjs";
 import { DEV, demoFetch, demoTxs } from "../src/demo-fixtures.mjs";
-import { createTrackerMcpServer, CORE_TOOL_NAMES, OPTIONAL_MODULES } from "../src/mcp.mjs";
+import { createTrackerMcpServer, CORE_TOOL_NAMES, PROOF_TOOL_NAMES, OPTIONAL_MODULES } from "../src/mcp.mjs";
 import {
   createHeadReader, decodeU64Le, dataPathFor, withProvenance, provenanceFor,
   TOOL_DATA_PATHS, SOURCE_SPECS, TIMESTAMP_NOW_KEY, DEFAULT_RPC_URL,
 } from "../src/provenance.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const RPC = "https://rpc.test";
-const HASH_F = "0x" + "ab".repeat(32);
-const HASH_B = "0x" + "cd".repeat(32);
-const T0 = Date.parse("2026-12-01T15:00:00Z");
-// 2026-12-01T14:59:54Z as SCALE u64 LE.
-const tsHex = (ms) => { let v = BigInt(ms), s = ""; for (let i = 0; i < 8; i++) { s += Number(v & 0xffn).toString(16).padStart(2, "0"); v >>= 8n; } return "0x" + s; };
+import { FX, FX_HASH, FX_NUMBER, FX_TIME, FX_PRESENT, fakeChain } from "./helpers/fake-chain.mjs";
 
-/** Fake Substrate JSON-RPC. `mode`: "finalized" | "best-only" | "down" | "rpc-error". */
-function fakeRpc(state) {
-  state.calls = 0;
-  const reply = (req) => {
-    const { id, method, params } = req;
-    if (state.mode === "best-only" && method === "chain_getFinalizedHead") return { jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } };
-    if (method === "chain_getFinalizedHead") return { jsonrpc: "2.0", id, result: HASH_F };
-    if (method === "chain_getHeader") return { jsonrpc: "2.0", id, result: { number: params?.[0] === HASH_F ? "0x81a58" : "0x81a60", parentHash: "0x00" } };
-    if (method === "chain_getBlockHash") return { jsonrpc: "2.0", id, result: HASH_B };
-    if (method === "state_getStorage" && params?.[0] === TIMESTAMP_NOW_KEY) return { jsonrpc: "2.0", id, result: tsHex(T0 - 6000) };
-    return { jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } };
-  };
-  return async (url, init = {}) => {
-    if (!String(url).startsWith(RPC)) return null;
-    state.calls++;
-    if (state.mode === "down") return { ok: false, status: 429, text: async () => "Too many connections. Please try again later." };
-    const body = JSON.parse(init.body);
-    const out = Array.isArray(body) ? body.map(reply) : reply(body);
-    return { ok: true, status: 200, text: async () => JSON.stringify(out) };
-  };
-}
+const RPC = "https://rpc.test";
+const HASH_F = FX_HASH;
+const T0 = Date.parse("2026-12-01T18:04:10Z");
+const fakeRpc = (state) => fakeChain(state, { url: RPC });
+const tsHex = (ms) => { let v = BigInt(ms), s = ""; for (let i = 0; i < 8; i++) { s += Number(v & 0xffn).toString(16).padStart(2, "0"); v >>= 8n; } return "0x" + s; };
 
 function reader(state, clock, opts = {}) {
   return createHeadReader({ rpcUrl: RPC, fetchImpl: fakeRpc(state), now: () => clock.t, cacheMs: 6000, ...opts });
@@ -64,9 +43,11 @@ test("head reader: finalized head live, then cache inside the refresh interval, 
   assert.equal(a.source, "live-rpc");
   assert.equal(a.status, "fresh");
   assert.equal(a.head, "finalized");
-  assert.equal(a.block_number, 0x81a58);
+  assert.equal(a.block_number, FX_NUMBER);
   assert.equal(a.block_hash, HASH_F);
-  assert.equal(a.block_time, new Date(T0 - 6000).toISOString());
+  assert.equal(a.state_root, FX.block.state_root);
+  assert.deepEqual(a.finality, { rule: "finalized-only", gadget: "AlephBFT", reorg_depth_assumed: 0 });
+  assert.equal(a.block_time, FX_TIME);
   assert.equal(a.read_at, new Date(T0).toISOString());
   assert.equal(a.rpc, RPC);
   assert.equal(a.refresh_interval_s, 6);
@@ -90,15 +71,23 @@ test("head reader: finalized head live, then cache inside the refresh interval, 
   assert.equal(c.read_at, new Date(T0 + 7000).toISOString());
 });
 
-test("head reader: falls back to the best head when the node has no finalized head, and says so", async () => {
-  const state = { mode: "best-only" };
-  const r = reader(state, { t: T0 });
-  const p = await r.read();
-  assert.equal(p.head, "best");
-  assert.equal(p.block_number, 0x81a60);
-  assert.equal(p.block_hash, HASH_B);
-  assert.equal(p.source, "live-rpc");
-  assert.ok(p.block_time);
+test("head reader: no finalized head is unknown, never a best-head fallback", async () => {
+  const state = { mode: "no-finalized" };
+  const p = await reader(state, { t: T0 }).read();
+  assert.equal(p.status, "unknown");
+  assert.equal(p.head, null);
+  assert.equal(p.block_hash, null);
+  assert.equal(p.state_root, null);
+  assert.match(p.error, /chain_getFinalizedHead/);
+  assert.ok(!state.methods.includes("chain_getBlockHash"), "never asks for the best head");
+});
+
+test("head reader: a header that does not hash to the finalized hash is rejected (pinned read)", async () => {
+  const state = { mode: "bad-header" };
+  const p = await reader(state, { t: T0 }).read();
+  assert.equal(p.status, "unknown");
+  assert.equal(p.block_hash, null);
+  assert.match(p.error, /hashes to/);
 });
 
 test("head reader: RPC down with no prior read is unknown, never a made-up head, and is not hammered", async () => {
@@ -145,7 +134,7 @@ test("head reader: demo mode reads nothing and says unknown", async () => {
 });
 
 test("every MCP tool has a documented data path with no local paths", () => {
-  const tools = [...CORE_TOOL_NAMES, ...Object.values(OPTIONAL_MODULES).map((s) => s.tool.name)];
+  const tools = [...CORE_TOOL_NAMES, ...PROOF_TOOL_NAMES, ...Object.values(OPTIONAL_MODULES).map((s) => s.tool.name)];
   for (const t of tools) {
     assert.ok(Array.isArray(TOOL_DATA_PATHS[t]), `data path for ${t}`);
     for (const s of TOOL_DATA_PATHS[t]) assert.ok(SOURCE_SPECS[s], `${t}: unknown source ${s}`);
@@ -189,13 +178,15 @@ const ARGS = {
   leaderboard: { limit: 3 },
   referral_link: { address: DEV.alice },
   referrals: { address: DEV.alice },
+  prove_balance: { address: FX_PRESENT },
+  verify_citation: { citation: FX, offline: true },
 };
 
-test("MCP: all nine tools return provenance with block hash, number, time and data path", async () => {
+test("MCP: all eleven tools return provenance with block hash, state root, number, time and data path", async () => {
   const state = { mode: "finalized" };
   const app = setupApp(state);
   const { server, tools } = await createTrackerMcpServer({ app, optional: {} });
-  assert.equal(tools.length, 9);
+  assert.equal(tools.length, 11);
   const [ct, st] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "t", version: "0" });
   await Promise.all([server.connect(st), client.connect(ct)]);
@@ -206,7 +197,8 @@ test("MCP: all nine tools return provenance with block hash, number, time and da
       const p = body.provenance;
       assert.ok(p, `${name} has provenance`);
       assert.equal(p.block_hash, HASH_F, name);
-      assert.equal(p.block_number, 0x81a58, name);
+      assert.equal(p.block_number, FX_NUMBER, name);
+      assert.equal(p.state_root, FX.block.state_root, name);
       assert.equal(p.head, "finalized", name);
       assert.ok(["live-rpc", "cache"].includes(p.source), name);
       assert.equal(p.rpc, RPC);
@@ -215,9 +207,15 @@ test("MCP: all nine tools return provenance with block hash, number, time and da
     }
     // get_vouchers cites the index head next to the chain head.
     const v = JSON.parse((await client.callTool({ name: "get_vouchers", arguments: ARGS.get_vouchers })).content[0].text);
-    if (typeof v.head === "number") assert.equal(v.provenance.data_path.index_lag_blocks, 0x81a58 - v.head);
+    if (typeof v.head === "number") assert.equal(v.provenance.data_path.index_lag_blocks, FX_NUMBER - v.head);
+    // Indexer sources are labelled unproven; the proof tool's source is proven.
+    for (const src of v.provenance.data_path.sources) { assert.equal(src.proven, false); assert.equal(src.proof, null); assert.ok(src.proof_reason); }
+    const pb = JSON.parse((await client.callTool({ name: "prove_balance", arguments: ARGS.prove_balance })).content[0].text);
+    assert.equal(pb.provenance.data_path.proven, true);
+    assert.equal(pb.citation.block.hash, HASH_F);
+    assert.equal(pb.citation.items[1].decoded.free, FX.items[1].decoded.free);
   } finally { await client.close(); await server.close(); }
-  assert.ok(state.calls <= 2, "one head read serves the whole burst");
+  assert.ok(state.methods.filter((m) => m === "chain_getFinalizedHead").length <= 3, "one head read serves the burst (plus the proof reads)");
 });
 
 test("MCP: RPC down gives an explicit unknown provenance and the tool still answers", async () => {

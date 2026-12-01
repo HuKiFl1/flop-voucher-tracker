@@ -87,3 +87,14 @@ test("README, AGENTS.md and SKILL.md document provenance and the data path for e
   }
   for (const f of ["provenance", "block_hash", "read_at", "refill_status", "sponsored_sessions", "stale", "unknown"]) assert.ok(skill.includes(f), `SKILL.md mentions ${f}`);
 });
+
+test("docs state the finality rule and what is proven vs unproven (0.7.0)", () => {
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  const llms = readFileSync(new URL("../llms.txt", import.meta.url), "utf8");
+  for (const [name, doc] of [["README", readme], ["AGENTS", agents], ["SKILL", skill], ["llms", llms]]) {
+    for (const f of ["AlephBFT", "finalized", "prove", "verify", "state_root", "proven: false"]) assert.ok(doc.includes(f), `${name} mentions ${f}`);
+    assert.match(doc, /reorg depth (assumed is )?0|reorg_depth_assumed/, `${name} states the reorg depth`);
+    assert.match(doc, /not GRANDPA|does not run GRANDPA/, `${name} says it is not GRANDPA`);
+  }
+  for (const doc of [readme, agents]) for (const t of ["prove_balance", "verify_citation", "/api/prove", "proof_valid_finality_unchecked", "not_finalized_on_node"]) assert.ok(doc.includes(t), t);
+});

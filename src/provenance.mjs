@@ -1,9 +1,14 @@
 // Provenance for every MCP tool result and CLI JSON output.
 //
 // Each answer carries the chain head it was read against, so a verdict can be
-// cited and rerun later by block hash and time. The head comes from the public
-// FLOP Testnet JSON-RPC (Substrate): the finalized head when the node offers
-// one, otherwise the best head, and the response says which.
+// cited and rerun later by block hash, state root and time. The head is the
+// node's FINALIZED head (chain_getFinalizedHead). FLOP Testnet finalizes with
+// AlephBFT (blocks are authored by BABE); a finalized block is not reverted,
+// so the reorg depth assumed is 0. Since 0.7.0 there is no best-head
+// fallback: a node with no finalized head gives `status: "unknown"`.
+//
+// The header is checked locally: its SCALE encoding must hash (blake2_256) to
+// the finalized hash the node named, so `state_root` is bound to `block_hash`.
 //
 // The head is cached for a short interval so a burst of tool calls does not
 // hammer the public node. A cached head is labelled `source: "cache"` with its
@@ -11,16 +16,23 @@
 // and the error; with no prior head every block field is null and
 // `status: "unknown"`. A head is never invented.
 //
-// Note: the tool payloads themselves come from public indexers (voucher index,
-// explorer, faucet, miner lists) or local state, not from this RPC. The
-// `data_path` block lists those sources and when each was last fetched.
+// Note: most tool payloads come from public indexers (voucher index,
+// explorer, faucet, miner lists) or local state, not from chain storage, and
+// are NOT proven: each `data_path` source says `proven: false` and why. On-chain
+// balances can be proven with `prove_balance` / `prove`, which return a
+// storage-proof citation that `verify_citation` / `verify` checks.
+
+import { headerHash, blockFromRpcHeader, UNPROVEN_SOURCES } from "./chain-proof.mjs";
 
 export const DEFAULT_RPC_URL = "https://testnet.flop.network";
 export const DEFAULT_HEAD_CACHE_MS = 6_000;
 // pallet_timestamp `Timestamp::Now` storage key: twox128("Timestamp") ++ twox128("Now").
 export const TIMESTAMP_NOW_KEY = "0xf0c365c3cf59d671eb72da0e7a4113c49f1f0515f462cdcf84e0f1d6045dfcbb";
 
-const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
+const HASH_RE = /^0x[0-9a-f]{64}$/;
+
+/** Short finality statement carried by every provenance object. */
+export const FINALITY_SUMMARY = Object.freeze({ rule: "finalized-only", gadget: "AlephBFT", reorg_depth_assumed: 0 });
 
 const iso = (ms) => new Date(ms).toISOString();
 const secs = (ms) => Math.max(0, Math.round(ms / 100) / 10);
@@ -32,12 +44,6 @@ export function decodeU64Le(hex) {
   for (let i = 16; i >= 2; i -= 2) v = (v << 8n) | BigInt(parseInt(hex.slice(i, i + 2), 16));
   const n = Number(v);
   return Number.isSafeInteger(n) ? n : null;
-}
-
-function parseBlockNumber(n) {
-  if (typeof n === "number" && Number.isSafeInteger(n) && n >= 0) return n;
-  if (typeof n === "string" && /^0x[0-9a-fA-F]+$/.test(n)) return parseInt(n, 16);
-  return null;
 }
 
 /**
@@ -83,39 +89,22 @@ export function createHeadReader({
   };
 
   async function fetchHead() {
-    let head = "finalized";
-    let hash = null;
-    try {
-      hash = result(await rpc(call("chain_getFinalizedHead")), "chain_getFinalizedHead");
-      if (!HASH_RE.test(String(hash))) throw Object.assign(new Error("chain_getFinalizedHead: not a block hash"), { rpcError: true });
-    } catch (e) {
-      // Fall back to the best head only when the node answered but has no
-      // finalized head. A timeout or HTTP error fails the whole read fast.
-      if (!e?.rpcError) throw e;
-      head = "best";
-      hash = null;
-    }
+    // Finalized head only. No best-head fallback: an unfinalized read can be
+    // reorged away, and a citation of it could later point at nothing.
+    const hash = String(result(await rpc(call("chain_getFinalizedHead")), "chain_getFinalizedHead")).toLowerCase();
+    if (!HASH_RE.test(hash)) throw new Error("chain_getFinalizedHead: not a block hash (no finalized head)");
     // One batched round trip for the header and the on-chain timestamp at that block.
-    const reqs = hash
-      ? [call("chain_getHeader", [hash]), call("state_getStorage", [TIMESTAMP_NOW_KEY, hash])]
-      : [call("chain_getHeader", []), null];
-    let replies = await rpc(reqs.filter(Boolean));
+    const reqs = [call("chain_getHeader", [hash]), call("state_getStorage", [TIMESTAMP_NOW_KEY, hash])];
+    let replies = await rpc(reqs);
     if (!Array.isArray(replies)) replies = [replies];
     const byId = new Map(replies.map((r) => [r?.id, r]));
-    const header = result(byId.get(reqs[0].id), "chain_getHeader");
-    const blockNumber = parseBlockNumber(header?.number);
-    if (blockNumber == null) throw new Error("chain_getHeader: no block number");
+    const block = blockFromRpcHeader(result(byId.get(reqs[0].id), "chain_getHeader"));
+    // Pinned read: the header the node returned must hash to the finalized hash.
+    const h = headerHash(block);
+    if (h !== hash) throw new Error(`chain_getHeader: header hashes to ${h}, not the finalized hash ${hash}`);
     let blockTime = null;
-    if (reqs[1]) {
-      try { blockTime = decodeU64Le(result(byId.get(reqs[1].id), "state_getStorage")); } catch { blockTime = null; }
-    }
-    if (!hash) {
-      // Best head: ask for its hash by number so the citation is exact.
-      hash = result(await rpc(call("chain_getBlockHash", [blockNumber])), "chain_getBlockHash");
-      if (!HASH_RE.test(String(hash))) throw new Error("chain_getBlockHash: not a block hash");
-      try { blockTime = decodeU64Le(result(await rpc(call("state_getStorage", [TIMESTAMP_NOW_KEY, hash])), "state_getStorage")); } catch { blockTime = null; }
-    }
-    return { head, block_number: blockNumber, block_hash: String(hash).toLowerCase(), block_time: blockTime };
+    try { blockTime = decodeU64Le(result(byId.get(reqs[1].id), "state_getStorage")); } catch { blockTime = null; }
+    return { head: "finalized", block_number: block.number, block_hash: hash, state_root: block.state_root, block_time: blockTime };
   }
 
   function shape(entry, { source, status, error = null, t, attemptedAt = t }) {
@@ -124,8 +113,10 @@ export function createHeadReader({
       attempted_at: iso(attemptedAt),
       block_number: entry?.block_number ?? null,
       block_hash: entry?.block_hash ?? null,
+      state_root: entry?.state_root ?? null,
       block_time: entry?.block_time != null ? iso(entry.block_time) : null,
       head: entry?.head ?? null,
+      finality: FINALITY_SUMMARY,
       source,
       status,
       cache_age_s: source === "cache" && entry ? secs(t - entry.at) : null,
@@ -186,6 +177,8 @@ export const SOURCE_SPECS = {
   leaderboardSnap: { kind: "state", what: "previous leaderboard snapshot for deltas (DATA_DIR/leaderboard-snapshot.json)" },
   referralEvents: { kind: "file", what: "agentwork.referral-settled/1 event log (REFERRAL_EVENTS or DATA_DIR/referral-settled.json), re-read every call" },
   claims: { kind: "file", what: "optional referral claim records (REFERRAL_CLAIMS), re-read every call" },
+  chainProof: { kind: "chain", what: "System::Account and Timestamp::Now with a storage proof (state_getReadProof) at the finalized head, checked against the header's state_root before it is returned", configKey: "rpcUrl" },
+  citationCheck: { kind: "chain", what: "the citation you pass in, checked offline (header hash, trie proof) and then against the RPC (header by hash, canonical hash, finalized head)", configKey: "rpcUrl" },
 };
 
 export const TOOL_DATA_PATHS = {
@@ -198,6 +191,8 @@ export const TOOL_DATA_PATHS = {
   leaderboard: ["network", "explorerPages", "vouchers", "txs", "leaderboardSnap"],
   referral_link: [],
   referrals: ["txs", "vouchers", "claims"],
+  prove_balance: ["chainProof"],
+  verify_citation: ["citationCheck"],
   // CLI-only commands.
   alerts: ["alertState", "faucet", "vouchers", "txs"],
 };
@@ -207,6 +202,8 @@ export const TOOL_NOTES = {
   recent_alerts: "Stored events only. They appear after an alert pass (server ALERT_POLL_MS, default 300 s, or an `alerts` cron run).",
   sponsored_sessions: "No network. The event log is re-read on every call; fail closed when missing or malformed.",
   referral_link: "No network; built from the arguments.",
+  prove_balance: "Proven: the balance fields and nonce come out of a storage proof against the finalized block's state root. Voucher totals are not part of this proof.",
+  verify_citation: "The verdict is about the cited block only, never the current state.",
 };
 
 function publicUrl(config, key) {
@@ -226,7 +223,9 @@ export function dataPathFor(tool, { config = {}, fetches = {}, now = Date.now() 
     const s = SOURCE_SPECS[name];
     const ttlMs = s.ttlMs ?? (s.ttlKey ? Number(config[s.ttlKey]) : NaN);
     const at = fetches[name];
-    const out = { name, kind: s.kind, what: s.what };
+    const out = s.kind === "chain"
+      ? { name, kind: s.kind, what: s.what, proven: true }
+      : { name, kind: s.kind, what: s.what, proven: false, proof: null, proof_reason: UNPROVEN_SOURCES[name] ?? "not chain storage" };
     if (s.configKey) out.url = publicUrl(config, s.configKey);
     out.refresh_interval_s = Number.isFinite(ttlMs) && ttlMs > 0 ? secs(ttlMs) : null;
     if (s.kind === "indexer") {
@@ -235,7 +234,7 @@ export function dataPathFor(tool, { config = {}, fetches = {}, now = Date.now() 
     }
     return out;
   });
-  const out = { tool, live: names.some((n) => SOURCE_SPECS[n].kind === "indexer"), sources };
+  const out = { tool, live: names.some((n) => ["indexer", "chain"].includes(SOURCE_SPECS[n].kind)), proven: names.length > 0 && names.every((n) => SOURCE_SPECS[n].kind === "chain"), sources };
   if (TOOL_NOTES[tool]) out.note = TOOL_NOTES[tool];
   return out;
 }
@@ -246,7 +245,7 @@ export function withProvenance(payload, provenance) {
   return { result: payload, provenance };
 }
 
-export const unknownHead = (error) => ({ read_at: null, attempted_at: new Date().toISOString(), block_number: null, block_hash: null, block_time: null, head: null, source: "none", status: "unknown", cache_age_s: null, refresh_interval_s: null, rpc: null, error });
+export const unknownHead = (error) => ({ read_at: null, attempted_at: new Date().toISOString(), block_number: null, block_hash: null, state_root: null, block_time: null, head: null, finality: FINALITY_SUMMARY, source: "none", status: "unknown", cache_age_s: null, refresh_interval_s: null, rpc: null, error });
 
 /**
  * Provenance for one tool answer: the chain head (read alongside the tool call

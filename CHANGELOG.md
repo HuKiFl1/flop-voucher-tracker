@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0
+
+- Storage-proof citations. New MCP tool `prove_balance`, CLI `prove <ss58,...>` and `GET /api/prove?address=` read `System::Account` (free, reserved, frozen, nonce) and `Timestamp::Now` with `state_getReadProof` at the finalized block and return a self-contained citation: header fields, `state_root`, storage keys, values, decoded fields and proof nodes. Values come out of the proof itself, and the proof is checked against the header's state root before anything is returned. Accounts with no entry are proven absent.
+- Verifier. New MCP tool `verify_citation` and CLI `verify <citation.json|-> [--offline] [--rpc <https url>]`. Offline: header fields must hash (blake2-256 of the SCALE header) to the cited hash; storage keys are re-derived, never trusted; the trie proof (sp-trie node codec, state versions 0 and 1) must give each value or its absence; decoded fields and block time must match the proven bytes. Online: the header is re-fetched by hash, and genesis, the canonical hash at that height and finality are checked. Verdicts `valid`, `invalid` (both final), `proof_valid_finality_unchecked` and `not_finalized_on_node` (retry). CLI exit codes 0 / 1 / 3.
+- Finality rule, stated everywhere. FLOP Testnet finalizes with AlephBFT (blocks authored by BABE), not GRANDPA. Only the finalized head is read; the best-head fallback from 0.6.1 is removed, so the reorg depth assumed is 0. `provenance` gains `state_root` and `finality`, and the head reader now rejects a header that does not hash to the finalized hash.
+- Unproven data is labelled. Every off-chain or indexer source in `provenance.data_path.sources[]` (voucher index, faucet, explorer, miner lists, leaderboard, stored alerts, local event logs) has `proven: false`, `proof: null` and a `proof_reason`. Voucher totals stay unproven: the voucher ledger is keyed by receipt, so one storage proof cannot show a per-account total.
+- No new dependencies: BLAKE2b, xxHash64/twox128, SCALE compact and the trie verifier are in `src/hashing.mjs`, `src/trie.mjs` and `src/chain-proof.mjs`. Tests use a captured finalized-block fixture (no network), including tampered proofs, values, headers, addresses and keys, shuffled proof nodes, forks, lagging nodes and RPC 429s.
+- Still read-only and keyless.
+
 ## 0.6.1
 
 - Provenance on every answer. Each MCP tool result (all nine tools) and each CLI JSON output now includes a `provenance` object: `read_at`, `block_number`, `block_hash` and `block_time` of the FLOP Testnet chain head read from the public RPC (`FLOP_RPC_URL`, default `https://testnet.flop.network`), `head` (`finalized`, or `best` when the node has no finalized head), `source` (`live-rpc` or `cache` with `cache_age_s` and `refresh_interval_s`), `status`, `rpc` and `error`. Verdicts can be cited and rerun by block hash and time.

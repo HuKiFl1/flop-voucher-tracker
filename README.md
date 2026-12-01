@@ -90,6 +90,8 @@ node src/cli.mjs leaderboard 5F...,5G...    # same, plus these opt-in addresses
 node src/cli.mjs ref 5F... --origin https://host   # emit a ?ref=<sponsor> first-session link
 node src/cli.mjs referrals 5F...            # settled and pending referrals for a sponsor
 node src/cli.mjs sponsored 5F...            # counted sponsored sessions (fail closed if no event log)
+node src/cli.mjs prove 5F... > citation.json # on-chain balance with a storage proof at the finalized block
+node src/cli.mjs verify citation.json       # exit 0 valid, 1 invalid, 3 retry (finality unchecked / not finalized)
 node src/cli.mjs mcp                        # stdio MCP server (prints help on a terminal)
 ```
 
@@ -110,7 +112,8 @@ All `GET`, JSON, cached for 15–30 s (issue search for 15 min).
 | `/api/referrals?sponsor=a&newcomer=b` | settled and pending referrals attributed from public transfers and optional claim records |
 | `/api/sponsored?address=a` | counted sponsored sessions from an optional `agentwork.referral-settled/1` log (fail closed if no log) |
 | `/api/dashboard?address=a&ref=` | public dashboard snapshot: voucher and referral series, leaderboards, miner and slot availability, faucet refill for a looked-up wallet, recent alerts, and a first-session CTA |
-| `/api/head?tool=<name>` | chain head (finalized when available) and the tool's data path, the same `provenance` object MCP tools and the CLI attach |
+| `/api/prove?address=a,b` | storage-proof citation of on-chain balances (`System::Account`) at the finalized block; 400 for a bad address, 502 if the RPC fails (`proof: null`) |
+| `/api/head?tool=<name>` | finalized chain head (with `state_root`) and the tool's data path, the same `provenance` object MCP tools and the CLI attach |
 | `/api/health` | `{ ok, samples }` liveness probe |
 | `/llms.txt`, `/AGENTS.md`, `/SKILL.md` | agent docs from the repo root |
 
@@ -138,8 +141,10 @@ A stdio MCP server, built with the official TypeScript SDK, exposes the same rea
 | `refill_status` | `address` | Faucet refill state: `cooldown`, `open`, `awaiting_settlement`, `needs_spend`, or `no_grant` |
 | `recent_alerts` | `address`, `since?` | Alerts this tracker has already recorded for that wallet (unix ms or ISO time). Same source as `GET /api/alerts` |
 | `sponsored_sessions` | `address` | Counted sponsored sessions from an optional `agentwork.referral-settled/1` log. Fail closed if no log is present |
+| `prove_balance` | `address` | **Proven** on-chain balance and nonce: a storage-proof citation at the finalized block |
+| `verify_citation` | `citation`, `offline?`, `rpc_url?` | Checks a citation (header hash, trie proof, then finality over RPC) and names every check |
 
-This release also registers `starter_slots`, `leaderboard`, `referral_link` and `referrals`, wired to the matching `app` methods. All nine tools are read-only. Prefer `check_wallet` for a one-shot view.
+This release also registers `starter_slots`, `leaderboard`, `referral_link` and `referrals`, wired to the matching `app` methods. All eleven tools are read-only. Prefer `check_wallet` for a one-shot view.
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
@@ -201,8 +206,10 @@ Every MCP tool result and every CLI JSON output carries a `provenance` object, s
   "attempted_at": "2026-12-01T15:19:01.219Z",
   "block_number": 531321,
   "block_hash": "0xf777d3d4fc18b141a1001f63823c9651b6b5615460d4e05b8ef6db32b2c5860c",
+  "state_root": "0x…",
   "block_time": "2026-12-01T15:18:52.000Z",
   "head": "finalized",
+  "finality": { "rule": "finalized-only", "gadget": "AlephBFT", "reorg_depth_assumed": 0 },
   "source": "live-rpc",
   "status": "fresh",
   "cache_age_s": null,
@@ -213,7 +220,8 @@ Every MCP tool result and every CLI JSON output carries a `provenance` object, s
     "tool": "get_vouchers",
     "live": true,
     "sources": [
-      { "name": "vouchers", "kind": "indexer", "what": "voucher index", "url": "https://flopmesh.com/api/vouchers",
+      { "name": "vouchers", "kind": "indexer", "what": "voucher index", "proven": false, "proof": null,
+        "proof_reason": "voucher index (flopmesh /api/vouchers): …", "url": "https://flopmesh.com/api/vouchers",
         "refresh_interval_s": 30, "fetched_at": "2026-12-01T15:18:54.969Z", "age_s": 6.3 }
     ],
     "index_head": 531246,
@@ -222,12 +230,47 @@ Every MCP tool result and every CLI JSON output carries a `provenance` object, s
 }
 ```
 
-- `block_number`, `block_hash`: the chain head from the public FLOP Testnet JSON-RPC (`FLOP_RPC_URL`, default `https://testnet.flop.network`). `head` says which: `finalized` (from `chain_getFinalizedHead`) or `best` when the node has no finalized head. `block_time` is the on-chain `Timestamp::Now` at that block, or `null` if it could not be read.
+- `block_number`, `block_hash`: the chain head from the public FLOP Testnet JSON-RPC (`FLOP_RPC_URL`, default `https://testnet.flop.network`). `head` is always `finalized` (from `chain_getFinalizedHead`); since 0.7.0 there is no best-head fallback. `state_root` is that block's state root, bound to `block_hash` by hashing the header locally. `block_time` is the on-chain `Timestamp::Now` at that block, or `null` if it could not be read. `finality` states the rule (AlephBFT, reorg depth 0); see Storage proofs and finality.
 - `read_at`: when that head was read (ISO UTC). `attempted_at`: when this answer tried to read it.
 - `source`: `live-rpc` (read for this answer), `cache` (a head read within `refresh_interval_s`, `HEAD_CACHE_MS`, default 6 s; `cache_age_s` says how old), or `none`.
 - `status`: `fresh`, `cached`, `stale` (the RPC failed; this is the last good head, with `error` and its age), `unknown` (the RPC failed and no head was ever read; every block field is `null`), or `not-read` (CLI `ref`, which makes no network calls). A head is never invented. A failed read is held for the refresh interval so a struggling node is not hammered, and a timeout (`RPC_TIMEOUT_MS`, default 5 s) does not trigger a second attempt.
 - `data_path`: where the payload itself came from. The payload is **not** read from the RPC. It comes from public indexers, this tracker's stored state, or a local file. For each indexer source, `fetched_at` and `age_s` give the last good fetch in this process, and `refresh_interval_s` is the in-memory cache. When the payload carries the voucher index's own head, `index_head` and `index_lag_blocks` show how far the index trails the chain head.
 - Input validation errors (a bad address) return before any read and carry no provenance. Tool errors after a read still include it.
+
+### Storage proofs and finality (0.7.0)
+
+**Finality rule.** FLOP Testnet authors blocks with BABE and finalizes them with **AlephBFT** (`pallet_aleph`); it does not run GRANDPA. The tracker reads only the node's **finalized** head (`chain_getFinalizedHead`) and never falls back to the best head. A finalized AlephBFT block is not reverted, so the **reorg depth assumed is 0** and no extra confirmations are added. If the node has no finalized head, `provenance.status` is `unknown` and no proof is issued. Every `provenance` carries `finality: { rule: "finalized-only", gadget: "AlephBFT", reorg_depth_assumed: 0 }`.
+
+**What a block hash pins.** `provenance` now includes `state_root`. The header the node returns is SCALE-encoded and hashed (blake2-256) locally; it must equal the finalized hash, so `state_root` is bound to `block_hash`. A block hash and time alone do not prove what was read; the storage proof below does.
+
+**Proven (on-chain storage):** `prove_balance` (MCP), `prove <ss58>` (CLI) and `GET /api/prove?address=` read `System::Account` (free, reserved, frozen, nonce) and `Timestamp::Now` with `state_getReadProof` at the finalized hash. The values are taken out of the proof itself (no separate `state_getStorage`), checked against the header's `state_root` before the citation is returned, and an account with no entry is **proven absent**. The citation is self-contained:
+
+```json
+{
+  "schema": "flop-voucher-tracker/citation@1",
+  "claim": "Storage values below are the state of finalized block #539549 (0x4d91…075a).",
+  "chain": { "genesis_hash": "0x918a…d800", "spec_name": "flop-testnet", "spec_version": 1014042, "state_version": 1, "rpc": "https://testnet.flop.network" },
+  "finality": { "rule": "finalized-only", "head": "finalized", "gadget": "AlephBFT (pallet_aleph); blocks are authored by BABE", "reorg_depth_assumed": 0, "note": "…" },
+  "block": { "hash": "0x4d91…075a", "number": 539549, "parent_hash": "0x…", "state_root": "0x4c54…e2e1", "extrinsics_root": "0x…", "digest_logs": ["0x…"], "time": "2026-12-01T18:04:07.003Z" },
+  "items": [
+    { "kind": "timestamp_now", "storage": "Timestamp::Now", "key": "0xf0c3…fcbb", "value": "0x…", "decoded": { "ms": 1796148247003, "iso": "2026-12-01T18:04:07.003Z" } },
+    { "kind": "system_account", "storage": "System::Account", "address": "5C…", "account_id": "0x…", "key": "0x26aa…", "value": "0x…", "decoded": { "nonce": 39576, "free": "66304501259975893459555830", "free_flop": "66304501.25997589345955583", "reserved": "0", "frozen": "0", "…": "…" } }
+  ],
+  "proof": ["0x…", "…"]
+}
+```
+
+**Verify:** `verify_citation` (MCP) or `verify <citation.json|-> [--offline] [--rpc <https url>]` (CLI).
+
+1. Offline: the header fields must hash to `block.hash`; every storage key is re-derived from the item (`twox128` pallet/item prefix plus `blake2_128_concat(account_id)`, and the address must decode to `account_id`), never taken from the citation; the trie proof must give exactly `value` (or absence) under `block.state_root`; `decoded` must match the proven bytes; `block.time` must be the proven `Timestamp::Now`. Proof-node order, duplicates and extra nodes do not matter, but a missing node is an incomplete proof, never "absent".
+2. Online (unless `--offline`): re-fetch the header **by hash** and compare its `state_root`, check genesis, check that the canonical hash at that height is the cited hash, and check the node's finalized head is at or above it. The RPC is the one you choose (`FLOP_RPC_URL` or `--rpc`), never the `chain.rpc` written inside the citation.
+
+Verdicts: `valid` (terminal), `invalid` (terminal; names the failed check), `proof_valid_finality_unchecked` (offline, or the RPC failed or answered 429; retry), `not_finalized_on_node` (that node is behind; retry or ask another). CLI exit codes: 0 valid, 1 invalid, 3 retry. A verdict is about the cited block only. A citation of block N says nothing about the balance now; to cite now, prove again.
+
+**Unproven (off-chain or indexer data):** voucher totals (the voucher index aggregates `Ledger::Credits`/`Holds`, which are keyed by receipt, so a single storage proof cannot show a per-account total), faucet `/limits` and `/health`, explorer transactions and sessions, miner lists, the leaderboard, stored alert state and local event logs. Each of these sources appears in `provenance.data_path.sources[]` with `proven: false`, `proof: null` and a `proof_reason`. `data_path.proven` is `true` only for `prove_balance` and `verify_citation`.
+
+**Trust that remains.** Finality is taken from the RPC node you verify against; AlephBFT justifications are not checked by this tool. Decoding assumes the `AccountInfo` layout of the cited `spec_version` (80 bytes: nonce, consumers, providers, sufficients, then free, reserved, frozen, flags as u128).
+
 
 ### Data path per tool
 
@@ -242,6 +285,8 @@ Every MCP tool result and every CLI JSON output carries a `provenance` object, s
 | `leaderboard` | Network leaderboard API, explorer `/api/sessions` + `/api/transactions` pages, voucher index; stored previous snapshot for deltas | `LEADERBOARD_CACHE_MS` (60 s); the last good page is kept on 429/503 and marked stale |
 | `referral_link` | Nothing; built from the arguments | n/a |
 | `referrals` | Explorer account transactions, voucher index, optional claim records file | 60 s, 30 s, file every call |
+| `prove_balance` | **Proven.** `System::Account` + `Timestamp::Now` with `state_getReadProof` at the finalized head (`FLOP_RPC_URL`) | Live on every call, never cached |
+| `verify_citation` | The citation you pass in (offline checks), then the RPC: header by hash, canonical hash, finalized head | Live on every call |
 
 A fresh MCP process has an empty cache, so its first call reads every source live. `GET /api/head?tool=<name>` on the HTTP server returns the same provenance object.
 
@@ -268,7 +313,7 @@ A fresh MCP process has an empty cache, so its first call reads every source liv
 | `TRACKER_ORIGIN` | `http://127.0.0.1:8787`. Public origin used by referral links |
 | `REFERRAL_CLAIMS` | empty. Optional path to `flop-referral-claim/v1` records (else `DATA_DIR/referral-claims.json`) |
 | `REFERRAL_EVENTS` | empty. Optional path to an `agentwork.referral-settled/1` log (else `DATA_DIR/referral-settled.json`). Fail closed if missing |
-| `FLOP_RPC_URL` | `https://testnet.flop.network`. Public JSON-RPC used only to read the chain head for `provenance` |
+| `FLOP_RPC_URL` | `https://testnet.flop.network`. Public JSON-RPC used to read the finalized head for `provenance`, storage proofs for `prove`, and finality checks for `verify` |
 | `HEAD_CACHE_MS` | `6000`. How long one head read is reused (`provenance.refresh_interval_s`) |
 | `RPC_TIMEOUT_MS` | `5000`. Head-read timeout; on failure provenance is `stale` or `unknown` |
 

@@ -65,6 +65,8 @@ export function parseSince(since) {
 }
 
 export const CORE_TOOL_NAMES = ["check_wallet", "get_vouchers", "refill_status", "recent_alerts", "sponsored_sessions"];
+/** Storage-proof tools (0.7.0): registered when the app exposes proveBalances() and verify(). */
+export const PROOF_TOOL_NAMES = ["prove_balance", "verify_citation"];
 
 /**
  * Optional sibling modules, loaded only if present. Expected (any one export is enough):
@@ -306,6 +308,47 @@ function registerCore(server, app) {
   });
 }
 
+/** Parses a citation passed as an object or a JSON string. */
+export function parseCitationArg(citation) {
+  if (citation && typeof citation === "object") return { ok: true, citation };
+  if (typeof citation === "string") {
+    if (citation.length > 4_000_000) return { ok: false, error: "citation too large" };
+    try { return { ok: true, citation: JSON.parse(citation) }; } catch { return { ok: false, error: "citation is not valid JSON" }; }
+  }
+  return { ok: false, error: "citation is required (the JSON returned by prove_balance)" };
+}
+
+function registerProof(server, app) {
+  if (typeof app?.proveBalances !== "function" || typeof app?.verify !== "function") return [];
+  server.registerTool("prove_balance", {
+    title: "Prove balance",
+    description: "On-chain FLOP balance (free, reserved, frozen) and nonce for one SS58 address, read from System::Account with a Substrate storage proof at the FINALIZED block (AlephBFT finality, reorg depth 0). Returns a self-contained citation: block header, state_root, storage keys, values and proof nodes, already checked against the state root. Voucher totals are indexer data and are not part of the proof. Read-only; keyless.",
+    inputSchema: { address: z.string().describe("SS58 wallet address") },
+    annotations: READ_ONLY,
+  }, async ({ address }) => {
+    const a = requireAddress(address);
+    if (!a.ok) return fail(a.error, { address: a.address });
+    return answer(app, "prove_balance", async () => ({ citation: await app.proveBalances(a.address) }));
+  });
+
+  server.registerTool("verify_citation", {
+    title: "Verify citation",
+    description: "Checks a storage-proof citation (from prove_balance, the `prove` CLI or GET /api/prove). Offline: the header fields must hash to block.hash, each storage key is re-derived, and the proof must give each value under block.state_root. Online (unless offline=true): re-fetches the header by hash and confirms genesis, the canonical hash at that height, and that the block is finalized. Verdict: valid | invalid | proof_valid_finality_unchecked | not_finalized_on_node. The answer is about the cited block, never the current state. Read-only.",
+    inputSchema: {
+      citation: z.union([z.string(), z.record(z.string(), z.any())]).describe("The citation object, or its JSON text"),
+      offline: z.boolean().optional().describe("Skip the RPC checks (finality stays unchecked)"),
+      rpc_url: z.string().url().optional().describe("Another https FLOP RPC to check finality against (default: this server's FLOP_RPC_URL)"),
+    },
+    annotations: READ_ONLY,
+  }, async ({ citation, offline, rpc_url }) => {
+    const c = parseCitationArg(citation);
+    if (!c.ok) return fail(c.error);
+    if (rpc_url && !/^https:\/\//.test(rpc_url)) return fail("rpc_url must be https");
+    return answer(app, "verify_citation", () => app.verify(c.citation, { offline: offline === true, rpcUrl: rpc_url ?? null }));
+  });
+  return [...PROOF_TOOL_NAMES];
+}
+
 function clipLeaderboard(board, limit) {
   if (!limit || !Array.isArray(board?.rows) || board.rows.length <= limit) return board;
   return { ...board, rows: board.rows.slice(0, limit) };
@@ -386,11 +429,12 @@ export async function createTrackerMcpServer({ app, config, fetchImpl, now, opti
   }
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
-    { instructions: "Read-only FLOP Testnet voucher tracker. Prefer check_wallet for a one-shot view. Tools never sign, claim or spend. Give one SS58 address per call. Every result has a provenance object (block_hash, block_number, read_at, source); cite block_hash and read_at, and do not cite a block when status is stale or unknown." },
+    { instructions: "Read-only FLOP Testnet voucher tracker. Prefer check_wallet for a one-shot view. Tools never sign, claim or spend. Give one SS58 address per call. Every result has a provenance object (block_hash, state_root, block_number, read_at, source); cite block_hash and read_at, and do not cite a block when status is stale or unknown. Only finalized heads are read (AlephBFT, reorg depth 0). Indexer data (vouchers, faucet, explorer) is unproven; for a proven balance use prove_balance and check it with verify_citation." },
   );
   registerCore(server, resolved);
+  const proofNames = registerProof(server, resolved);
   const optionalNames = registerOptional(server, resolved, cfg, modules);
-  return { server, app: resolved, config: cfg, modules, tools: [...CORE_TOOL_NAMES, ...optionalNames] };
+  return { server, app: resolved, config: cfg, modules, tools: [...CORE_TOOL_NAMES, ...proofNames, ...optionalNames] };
 }
 
 /** Demo or live runtime used by the stdio entry. Never starts the HTTP listener. */
@@ -421,6 +465,8 @@ export function helpText({ tools = CORE_TOOL_NAMES, version = SERVER_VERSION } =
     "  refill_status         address            Faucet refill state (cooldown / open / needs spend)",
     "  recent_alerts         address, since?    Alerts this tracker has recorded for the wallet",
     "  sponsored_sessions    address            Counted sponsored sessions from agentwork.referral-settled/1 (fail closed)",
+    "  prove_balance         address            On-chain balance + nonce with a storage proof at the finalized block",
+    "  verify_citation       citation, offline? Check a storage-proof citation (header hash, trie proof, finality)",
     "  starter_slots         address?, model?   Advertised starter sessions (when the starter-slots module is present)",
     "  leaderboard           address?, limit?   Public voucher board (when the leaderboard module is present)",
     "  referral_link         address, origin?   Keyless ?ref=<sponsor> first-session link (when the referrals module is present)",
@@ -428,9 +474,10 @@ export function helpText({ tools = CORE_TOOL_NAMES, version = SERVER_VERSION } =
     "",
     `This process currently lists: ${tools.join(", ")}.`,
     "",
-    "Every result carries `provenance`: the chain head (finalized when available) read from",
-    "FLOP_RPC_URL (default https://testnet.flop.network) by block number, hash and time, whether",
-    "it was live or cached, and where the payload came from. A failed read says stale or unknown.",
+    "Every result carries `provenance`: the FINALIZED chain head (AlephBFT, reorg depth 0) read from",
+    "FLOP_RPC_URL (default https://testnet.flop.network) by block number, hash, state root and time,",
+    "whether it was live or cached, and where the payload came from. A failed read says stale or",
+    "unknown. Indexer data is marked proven: false; prove_balance returns a storage proof.",
     "",
     "Stdio is used when stdin is a pipe (Claude Desktop, Cursor, and other MCP clients).",
     "From a terminal this prints help and exits, unless you pass --serve.",

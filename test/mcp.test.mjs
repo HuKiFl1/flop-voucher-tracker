@@ -12,7 +12,7 @@ import {
   requireAddress, parseSince, detectOptionalModules, bindAppOptional, createTrackerMcpServer,
   getVouchers, getRefillStatus, getRecentAlerts, getCheckWallet, getSponsoredSessions,
   helpText, shouldServeStdio,
-  CORE_TOOL_NAMES, SERVER_NAME,
+  CORE_TOOL_NAMES, PROOF_TOOL_NAMES, SERVER_NAME,
 } from "../src/mcp.mjs";
 
 const DEMO_NOW = Date.parse("2026-11-30T22:00:00Z");
@@ -153,7 +153,7 @@ test("server: first alerts pass is silent, then minted + refill_open show up in 
   const app = createApp(cfg, { fetchImpl: demoFetch({ balances, txs: demoTxs(DEMO_NOW) }), now: () => t });
   await withClient({ app, config: cfg, optional: {} }, async ({ client }) => {
     const listed = await client.listTools();
-    assert.deepEqual(listed.tools.map((x) => x.name).sort(), [...CORE_TOOL_NAMES, "leaderboard", "referral_link", "referrals", "starter_slots"].sort());
+    assert.deepEqual(listed.tools.map((x) => x.name).sort(), [...CORE_TOOL_NAMES, ...PROOF_TOOL_NAMES, "leaderboard", "referral_link", "referrals", "starter_slots"].sort());
     for (const tool of listed.tools) {
       assert.equal(tool.annotations.readOnlyHint, true);
       assert.equal(tool.annotations.destructiveHint, false);
@@ -236,7 +236,7 @@ test("MCP server info and instructions stay keyless and read-only", async () => 
   await withClient({ app, config: cfg, optional: {} }, async ({ client }) => {
     // initialize already ran; inspect the negotiated server info via list
     const listed = await client.listTools();
-    assert.equal(listed.tools.length, 9);
+    assert.equal(listed.tools.length, 11);
     assert.ok(listed.tools.some((t) => t.name === "starter_slots"));
     assert.ok(listed.tools.some((t) => t.name === "leaderboard"));
     assert.ok(listed.tools.some((t) => t.name === "referral_link"));
@@ -270,7 +270,7 @@ test("real createApp registers starter_slots, leaderboard, referral_link and ref
   await Promise.all([built.server.connect(serverTransport), client.connect(clientTransport)]);
   try {
     const listed = (await client.listTools()).tools.map((t) => t.name).sort();
-    assert.deepEqual(listed, [...CORE_TOOL_NAMES, "leaderboard", "referral_link", "referrals", "starter_slots"].sort());
+    assert.deepEqual(listed, [...CORE_TOOL_NAMES, ...PROOF_TOOL_NAMES, "leaderboard", "referral_link", "referrals", "starter_slots"].sort());
     for (const tool of (await client.listTools()).tools) {
       assert.equal(tool.annotations.readOnlyHint, true);
       assert.equal(tool.annotations.destructiveHint, false);
