@@ -179,6 +179,8 @@ export const SOURCE_SPECS = {
   claims: { kind: "file", what: "optional referral claim records (REFERRAL_CLAIMS), re-read every call" },
   chainProof: { kind: "chain", what: "System::Account and Timestamp::Now with a storage proof (state_getReadProof) at the finalized head, checked against the header's state_root before it is returned", configKey: "rpcUrl" },
   voucherProof: { kind: "chain", what: "Ledger::Instruments (+ counter), Assets::Asset, Assets::Account, Holder::BalancesOnHold, Ledger::CounterForCredits and any listed Ledger::Credits entries, with one storage proof (state_getReadProof) at the finalized head, checked against the header's state_root before it is returned", configKey: "rpcUrl" },
+  claimBasisProof: { kind: "chain", what: "K voucher storage proofs (Assets::Account and the rest of prove_vouchers) at K finalized blocks, plus optional FLOPCLAIM remark extrinsics proven against extrinsics_root, each block cross-checked on any configured extra node, all checked locally before they are returned", configKey: "rpcUrl" },
+  claimRemark: { kind: "none", what: "a FLOPCLAIM remark payload built from the arguments; no network, never signs" },
   citationCheck: { kind: "chain", what: "the citation you pass in, checked offline (header hash, trie proof) and then against the RPC (header by hash, canonical hash, finalized head)", configKey: "rpcUrl" },
 };
 
@@ -195,6 +197,8 @@ export const TOOL_DATA_PATHS = {
   prove_balance: ["chainProof"],
   prove_vouchers: ["voucherProof"],
   verify_citation: ["citationCheck"],
+  prove_claim_basis: ["claimBasisProof"],
+  claim_remark: ["claimRemark"],
   // CLI-only commands.
   alerts: ["alertState", "faucet", "vouchers", "txs"],
 };
@@ -207,6 +211,8 @@ export const TOOL_NOTES = {
   prove_balance: "Proven: the balance fields and nonce come out of a storage proof against the finalized block's state root. For vouchers use prove_vouchers.",
   prove_vouchers: "Proven: per-leg voucher balances (Assets::Account) at the finalized block, complete over the proven instrument set. Listed receipts are proven one by one; receipts.complete says whether every pending credit in state was listed.",
   verify_citation: "The verdict is about the cited block only, never the current state.",
+  prove_claim_basis: "Proven: voucher balances at several finalized blocks (the sizing figure is the window minimum), and any listed FLOPCLAIM remark from the account (a signed extrinsic proven against extrinsics_root). Sizing input only: nothing on FLOP locks a voucher, so the account could pledge the same proceeds elsewhere.",
+  claim_remark: "No network. Builds the payload; the account holder submits it from their own wallet.",
 };
 
 function publicUrl(config, key) {

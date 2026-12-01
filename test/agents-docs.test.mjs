@@ -13,7 +13,7 @@ const agents = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
 const skill = readFileSync(new URL("../SKILL.md", import.meta.url), "utf8");
 const skillCopy = readFileSync(new URL("../skills/flop-voucher-tracker/SKILL.md", import.meta.url), "utf8");
 
-const CLI_SUBCOMMANDS = ["check", "alerts", "starter-slots", "leaderboard", "ref", "referrals", "sponsored", "mcp"];
+const CLI_SUBCOMMANDS = ["check", "alerts", "starter-slots", "leaderboard", "ref", "referrals", "sponsored", "prove-claim-basis", "claim-remark", "mcp"];
 
 test("SKILL.md frontmatter has name and description, and the skills/ copy matches", () => {
   assert.equal(skill, skillCopy);
@@ -97,4 +97,17 @@ test("docs state the finality rule and what is proven vs unproven (0.7.0)", () =
     assert.match(doc, /not GRANDPA|does not run GRANDPA/, `${name} says it is not GRANDPA`);
   }
   for (const doc of [readme, agents]) for (const t of ["prove_balance", "verify_citation", "/api/prove", "proof_valid_finality_unchecked", "not_finalized_on_node"]) assert.ok(doc.includes(t), t);
+});
+
+test("docs describe claim basis (0.9.0): tools, route, limits and the no-lock caveat", () => {
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  const llms = readFileSync(new URL("../llms.txt", import.meta.url), "utf8");
+  const changelog = readFileSync(new URL("../CHANGELOG.md", import.meta.url), "utf8");
+  for (const [name, doc] of [["README", readme], ["AGENTS", agents], ["SKILL", skill], ["llms", llms]]) {
+    for (const f of ["prove_claim_basis", "claim_remark", "FLOPCLAIM", "require", "minimum", "retry"]) assert.ok(doc.toLowerCase().includes(f.toLowerCase()), `${name} mentions ${f}`);
+    assert.match(doc, /nothing on FLOP (can )?locks? a voucher/i, `${name} says nothing locks a voucher`);
+  }
+  for (const doc of [readme, agents]) for (const f of ["/api/prove-claim-basis", "/api/claim-remark", "FLOP_CROSS_RPC_URLS", "remark_hints_rejected", "claim-basis@1", "DNS rebinding"]) assert.ok(doc.includes(f), f);
+  assert.match(changelog, /^## 0\.9\.0/m);
+  assert.equal(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version, "0.9.0");
 });

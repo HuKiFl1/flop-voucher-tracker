@@ -12,8 +12,13 @@
 // flop-voucher-tracker prove       <ss58,...>   — on-chain balances with a storage proof at the finalized block (a citation).
 // flop-voucher-tracker prove-vouchers <ss58> [--receipts <id,id>] — voucher balances per leg with a storage proof
 //   at the finalized block (a voucher citation); optional pending receipts by Ledger::Credits id.
+// flop-voucher-tracker prove-claim-basis <ss58> [--samples K] [--spacing M] [--remark block:index ...] [--rpc2 <https url>]
+//   — claim basis: K finalized voucher samples (window minimum), optional proven FLOPCLAIM remarks (bind / pledge).
+// flop-voucher-tracker claim-remark --action bind|pledge --evm 0x.. --evm-chain-id N --nonce N [--contract 0x..] [--note 0x..]
+//   — build a FLOPCLAIM remark payload to submit yourself from your own wallet (no network, never signs).
 // flop-voucher-tracker verify      <file|->     — check a citation: header hash + trie proof, then finality over RPC.
 //   --offline skips the RPC; --rpc <https url> checks finality against another node.
+//   Claim-basis citations also take --rpc2 <https url> (extra node) and --require-sources N (distinct nodes that must confirm).
 //   Exit codes: 0 valid, 1 invalid, 3 proof valid but finality unchecked / not yet finalized on that node.
 // flop-voucher-tracker mcp [--serve]             — stdio MCP server (read-only, keyless).
 // Read-only and keyless: never opens a session or spends FLOP.
@@ -21,6 +26,7 @@ import { createApp, defaultConfig } from "../server/app.mjs";
 import { parseOutputs } from "./alerts.mjs";
 import { presentCheckWallet } from "./check-wallet.mjs";
 import { withProvenance, dataPathFor, provenanceFor } from "./provenance.mjs";
+import { publicHttpsUrl } from "./claim-basis.mjs";
 
 const [cmd, ...rest] = process.argv.slice(2);
 const usage = () => {
@@ -35,7 +41,9 @@ const usage = () => {
     "  flop-voucher-tracker sponsored <ss58>",
     "  flop-voucher-tracker prove <ss58>[,<ss58>...]",
     "  flop-voucher-tracker prove-vouchers <ss58> [--receipts <0xid,0xid...>]",
-    "  flop-voucher-tracker verify <citation.json|-> [--offline] [--rpc <https url>]",
+    "  flop-voucher-tracker prove-claim-basis <ss58> [--samples K] [--spacing M] [--remark <block:index>]... [--rpc2 <https url>]",
+    "  flop-voucher-tracker claim-remark --action bind|pledge --evm <0x..> --evm-chain-id <n> --nonce <n> [--contract <0x..>] [--note <0x..>]",
+    "  flop-voucher-tracker verify <citation.json|-> [--offline] [--rpc <https url>] [--rpc2 <https url>] [--require-sources <n>]",
     "  flop-voucher-tracker mcp [--serve]",
     "",
     "  --others  treat the addresses as not yours (skip the self-pay check between them)",
@@ -44,6 +52,8 @@ const usage = () => {
     "  TRACKER_ORIGIN         public origin used by `ref` (default http://127.0.0.1:8787)",
     "  prove     storage proof of System::Account at the FINALIZED head (AlephBFT, reorg depth 0)",
     "  prove-vouchers  storage proof of the account's voucher balance under every Ledger instrument (instrument set proven complete)",
+    "  prove-claim-basis  K voucher samples at K finalized blocks (sizing = window minimum) plus optional proven FLOPCLAIM remarks; read-only",
+    "  claim-remark  builds a FLOPCLAIM payload for you to submit yourself; no network, never signs",
     "  verify    exit 0 valid, 1 invalid, 3 proof valid but finality unchecked or not finalized on that node",
     "  mcp       stdio MCP server (read-only). Prints help on a terminal; pass --serve to force stdio.",
   ].join("\n"));
@@ -57,7 +67,7 @@ if (cmd === "mcp") {
   // Stdio serve must keep this process alive; exiting here would close the server.
   if (out.mode !== "serve") process.exit(0);
 } else {
-  const KNOWN = new Set(["alerts", "check", "starter-slots", "slots", "leaderboard", "ref", "referrals", "sponsored", "prove", "prove-vouchers", "verify"]);
+  const KNOWN = new Set(["alerts", "check", "starter-slots", "slots", "leaderboard", "ref", "referrals", "sponsored", "prove", "prove-vouchers", "prove-claim-basis", "claim-remark", "verify"]);
   const sub = KNOWN.has(cmd) ? (cmd === "slots" ? "starter-slots" : cmd) : "check";
   const args = sub === cmd || cmd === "slots" ? rest : [cmd, ...rest];
 
@@ -65,8 +75,13 @@ if (cmd === "mcp") {
     const i = args.indexOf(name);
     return i >= 0 ? args[i + 1] : null;
   }
-  const addresses = args.filter((a) => !a.startsWith("--") && a !== flag("--model") && a !== flag("--origin") && a !== flag("--newcomer") && a !== flag("--rpc") && a !== flag("--receipts")).join(",");
-  if ((sub === "check" || sub === "alerts" || sub === "ref" || sub === "referrals" || sub === "sponsored" || sub === "prove" || sub === "prove-vouchers" || sub === "verify") && !addresses) { usage(); process.exit(2); }
+  // Flags that take a value; their values are never read as addresses.
+  const VALUE_FLAGS = new Set(["--model", "--origin", "--newcomer", "--rpc", "--rpc2", "--receipts", "--samples", "--spacing", "--remark", "--require-sources", "--action", "--evm", "--evm-chain-id", "--nonce", "--contract", "--note", "--genesis"]);
+  const multi = (name) => args.flatMap((a, i) => (a === name && args[i + 1] != null ? String(args[i + 1]).split(",") : [])).filter(Boolean);
+  const positional = args.filter((a, i) => !a.startsWith("--") && !VALUE_FLAGS.has(args[i - 1]));
+  const addresses = positional.join(",");
+  if ((sub === "check" || sub === "alerts" || sub === "ref" || sub === "referrals" || sub === "sponsored" || sub === "prove" || sub === "prove-vouchers" || sub === "prove-claim-basis" || sub === "verify") && !addresses) { usage(); process.exit(2); }
+  const intFlag = (name) => { const v = flag(name); if (v == null) return undefined; if (!/^\d+$/.test(v)) { console.log(JSON.stringify({ error: `${name} must be a whole number` })); process.exit(2); } return Number(v); };
 
   const base = defaultConfig();
   if (sub === "prove") {
@@ -87,16 +102,38 @@ if (cmd === "mcp") {
       console.log(JSON.stringify({ error: String(e?.message ?? e), proof: null }, null, 2));
       process.exit(/SS58|address|receipt/.test(String(e?.message)) ? 2 : 1);
     }
+  } else if (sub === "prove-claim-basis") {
+    const app = createApp({ ...base, pollMs: 0 });
+    try {
+      const citation = await app.proveClaimBasis(addresses, { samples: intFlag("--samples"), spacing: intFlag("--spacing"), remarks: multi("--remark"), rpcUrls: multi("--rpc2") });
+      console.log(JSON.stringify(citation, null, 2));
+    } catch (e) {
+      console.log(JSON.stringify({ error: String(e?.message ?? e), proof: null }, null, 2));
+      process.exit(/SS58|address|samples|spacing|remark hint|at most|rpc url|exactly one/.test(String(e?.message)) ? 2 : 1);
+    }
+  } else if (sub === "claim-remark") {
+    const app = createApp({ ...base, pollMs: 0 });
+    try {
+      const need = (n) => { const v = flag(n); if (v == null) throw new Error(`${n} is required`); return v; };
+      const out = app.claimRemark({ action: need("--action"), evm_address: need("--evm"), evm_chain_id: need("--evm-chain-id"), nonce: need("--nonce"), contract: flag("--contract") ?? undefined, note_id: flag("--note") ?? undefined, genesis: flag("--genesis") ?? undefined });
+      console.log(JSON.stringify(out, null, 2));
+    } catch (e) {
+      console.log(JSON.stringify({ error: String(e?.message ?? e) }, null, 2));
+      process.exit(2);
+    }
   } else if (sub === "verify") {
     const { readFileSync } = await import("node:fs");
-    const path = args.find((a) => !a.startsWith("--") && a !== flag("--rpc"));
+    const path = positional[0];
     let citation;
     try { citation = JSON.parse(readFileSync(path === "-" ? 0 : path, "utf8")); }
     catch (e) { console.log(JSON.stringify({ valid: false, verdict: "invalid", error: `cannot read citation: ${e?.message ?? e}` }, null, 2)); process.exit(1); }
     const rpcUrl = flag("--rpc");
-    if (rpcUrl && !/^https:\/\//.test(rpcUrl)) { console.log(JSON.stringify({ error: "--rpc must be an https URL" })); process.exit(2); }
+    if (rpcUrl) { const u = publicHttpsUrl(rpcUrl); if (!u.ok) { console.log(JSON.stringify({ error: `--rpc ${u.error}` })); process.exit(2); } }
+    const rpcUrls = multi("--rpc2");
+    for (const r of rpcUrls) { const u = publicHttpsUrl(r); if (!u.ok) { console.log(JSON.stringify({ error: `--rpc2 ${u.error}` })); process.exit(2); } }
+    const requireSources = intFlag("--require-sources") ?? 1;
     const app = createApp({ ...base, pollMs: 0 });
-    const out = await app.verify(citation, { offline: args.includes("--offline"), rpcUrl });
+    const out = await app.verify(citation, { offline: args.includes("--offline"), rpcUrl, rpcUrls, requireSources });
     console.log(JSON.stringify(out, null, 2));
     process.exit(out.verdict === "valid" ? 0 : out.verdict === "invalid" ? 1 : 3);
   } else if (sub === "ref") {

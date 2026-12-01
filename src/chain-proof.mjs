@@ -59,6 +59,7 @@ export const UNPROVEN_SOURCES = Object.freeze({
   leaderboardSnap: "this tracker's own stored state",
   referralEvents: "local agentwork event log",
   claims: "local claim records",
+  claimRemark: "built from the arguments; nothing is read from the chain",
 });
 
 const HASH_RE = /^0x[0-9a-f]{64}$/;
@@ -210,6 +211,21 @@ async function finalizedHead(rpc) {
   return finalized;
 }
 
+/** Confirms `hash` is canonical and at or below the node's finalized head; returns it, or throws. */
+export async function finalizedBlock(rpc, hash) {
+  const h = String(hash ?? "").toLowerCase();
+  if (!HASH_RE.test(h)) throw new Error("block hash must be a 0x 32-byte hash");
+  const [hdr, fin] = await rpc.batch([["chain_getHeader", [h]], ["chain_getFinalizedHead", []]]);
+  if (!hdr) throw new Error(`node has no header for ${h}`);
+  const blk = blockFromRpcHeader(hdr);
+  if (headerHash(blk) !== h) throw new Error(`header for ${h} hashes to ${headerHash(blk)}; refusing to cite it`);
+  const [canon, finHdr] = await rpc.batch([["chain_getBlockHash", [blk.number]], ["chain_getHeader", [String(fin).toLowerCase()]]]);
+  const finNumber = blockFromRpcHeader(finHdr).number;
+  if (finNumber < blk.number) throw new Error(`block #${blk.number} is above the node's finalized head #${finNumber}; refusing to cite it`);
+  if (String(canon).toLowerCase() !== h) throw new Error(`block ${h} is not the canonical block at #${blk.number}; refusing to cite it`);
+  return h;
+}
+
 /**
  * Reads `items` (each with a derived key) with one state_getReadProof at the
  * finalized head, checks the header hash, and fills value/decoded from the
@@ -270,7 +286,7 @@ async function readAtFinalized(items, { rpc, now, schema, claim, at = null }) {
  * duplicate of one already counted are left out and reported in
  * hints_rejected; they are never summed.
  */
-export async function citeVouchers(address, { rpc = createRpc(), now = () => Date.now(), receipts = [] } = {}) {
+export async function citeVouchers(address, { rpc = createRpc(), now = () => Date.now(), receipts = [], at = null } = {}) {
   const addr = String(address ?? "").trim();
   const d = decodeSs58(addr);
   if (!d.ok) throw new Error(`not a valid SS58 address (${d.reason})`);
@@ -280,7 +296,10 @@ export async function citeVouchers(address, { rpc = createRpc(), now = () => Dat
   if (badHint) throw new Error(`receipt id must be a 0x 32-byte hash: ${badHint.slice(0, 80)}`);
   const accountId = "0x" + d.publicKey;
 
-  const finalized = await finalizedHead(rpc);
+  // `at` (0.9.0) pins the read to an earlier block, but only one that is on the
+  // node's canonical chain at or below its finalized head: never a best-head or
+  // fork block.
+  const finalized = at ? await finalizedBlock(rpc, at) : await finalizedHead(rpc);
   const prefix = VOUCHER_PREFIXES.ledgerInstruments;
   const listedKeys = await rpc.call("state_getKeysPaged", [prefix, MAX_INSTRUMENTS + 1, prefix, finalized]);
   const instruments = [...new Set((listedKeys ?? []).map((k) => idFromSingleMapKey(prefix, k)).filter(Boolean))].sort();
@@ -416,40 +435,63 @@ export async function verifyCitation(citation, { rpc = null, offline = false } =
     check("finality", false, offline ? "skipped (offline)" : "skipped (no RPC)");
     return done("proof_valid_finality_unchecked", { items });
   }
+  const online = await checkBlockOnNode(rpc, b, citation.chain.genesis_hash);
+  for (const c of online.checks) checks.push(c);
+  return done(online.verdict, {
+    items,
+    ...(online.verdict === "valid" ? { verified_against: rpc.rpcUrl ?? null } : {}),
+    ...(online.error ? { error: online.error } : {}),
+  });
+}
+
+/**
+ * Asks one RPC node whether a cited block (header fields: hash, number,
+ * parent_hash, state_root) is on its canonical chain and finalized, and that the
+ * node is on the cited genesis. Used by verifyCitation and by claim-basis
+ * verification, so every check says the same thing.
+ *   "valid"                          genesis matches, canonical hash at that height is the cited hash, header by hash agrees, finalized head >= height
+ *   "invalid"                        wrong genesis, or a different hash is canonical at a height the node has finalized (terminal)
+ *   "not_finalized_on_node"          the node's finalized head is below the block (retry later)
+ *   "proof_valid_finality_unchecked" the node could not answer (RPC error, pruned) (retry, or ask another node)
+ */
+export async function checkBlockOnNode(rpc, b, genesisHash) {
+  const checks = [];
+  const check = (name, ok, detail = null) => { checks.push({ name, ok: !!ok, ...(detail ? { detail } : {}) }); return !!ok; };
+  const res = (verdict, extra = {}) => ({ verdict, checks, ...extra });
   try {
     const [hdr, genesis, finalized] = await rpc.batch([
       ["chain_getHeader", [b.hash]],
       ["chain_getBlockHash", [0]],
       ["chain_getFinalizedHead", []],
     ]);
-    if (!check("genesis", String(genesis).toLowerCase() === citation.chain.genesis_hash, `node genesis ${genesis}`)) return done("invalid", { items });
+    if (!check("genesis", String(genesis).toLowerCase() === genesisHash, `node genesis ${genesis}`)) return res("invalid");
     const [canon, finHdr] = await rpc.batch([["chain_getBlockHash", [b.number]], ["chain_getHeader", [finalized]]]);
     const finNumber = blockFromRpcHeader(finHdr).number;
     // A node that has not finalized this height yet can still be on another
     // fork there, so nothing about canonicality is final until it has.
     if (finNumber < b.number) {
       check("finalized", false, `node finalized head is #${finNumber}, below #${b.number}`);
-      return done("not_finalized_on_node", { items });
+      return res("not_finalized_on_node");
     }
     if (canon == null) {
       check("canonical", false, `node has no block at #${b.number} (pruned or warp-synced?); ask another node`);
-      return done("proof_valid_finality_unchecked", { items });
+      return res("proof_valid_finality_unchecked");
     }
     // Finalized at or above this height and a different hash there: the cited
     // block was never finalized on this chain. Final.
-    if (!check("canonical", String(canon).toLowerCase() === b.hash, `canonical hash at #${b.number} is ${canon}`)) return done("invalid", { items });
+    if (!check("canonical", String(canon).toLowerCase() === b.hash, `canonical hash at #${b.number} is ${canon}`)) return res("invalid");
     if (!hdr) {
       check("header_by_hash", false, "node returned no header for a hash it lists as canonical");
-      return done("proof_valid_finality_unchecked", { items });
+      return res("proof_valid_finality_unchecked");
     }
     const live = blockFromRpcHeader(hdr);
     const same = live.state_root === b.state_root && live.number === b.number && live.parent_hash === b.parent_hash;
-    if (!check("header_by_hash", same, same ? `state_root ${live.state_root}` : "node header for this hash differs")) return done("invalid", { items });
+    if (!check("header_by_hash", same, same ? `state_root ${live.state_root}` : "node header for this hash differs")) return res("invalid");
     check("finalized", true, `node finalized head #${finNumber} >= #${b.number}`);
-    return done("valid", { items, verified_against: rpc.rpcUrl ?? null });
+    return res("valid");
   } catch (e) {
     check("finality", false, `RPC error: ${e.message}`);
-    return done("proof_valid_finality_unchecked", { items, error: e.message });
+    return res("proof_valid_finality_unchecked", { error: e.message });
   }
 }
 

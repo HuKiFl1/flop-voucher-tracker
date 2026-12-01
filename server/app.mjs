@@ -32,6 +32,8 @@ import { DEMO_DASHBOARD_SEEDS, demoAlertEvents, demoReferralSettledEvents } from
 import { parseReferralSettledEvents, sponsoredSessionsForWallet, SPONSORED_LIMITS } from "../src/sponsored.mjs";
 import { createHeadReader, dataPathFor, DEFAULT_RPC_URL, DEFAULT_HEAD_CACHE_MS } from "../src/provenance.mjs";
 import { createRpc, citeAccounts, citeVouchers, verifyCitation, MAX_ADDRESSES as PROOF_MAX_ADDRESSES, MAX_RECEIPTS } from "../src/chain-proof.mjs";
+import { citeClaimBasis, verifyClaimBasis, publicHttpsUrl, CLAIM_BASIS_SCHEMA, MAX_CROSS_RPCS } from "../src/claim-basis.mjs";
+import { buildClaimRemark } from "../src/claim-remark.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const ROOT_DOCS = {
@@ -76,6 +78,11 @@ export function defaultConfig(env = process.env) {
     referralEventsPath: env.REFERRAL_EVENTS ?? env.REFERRAL_EVENTS_PATH ?? "",
     // Provenance: chain head every answer is read against (finalized when available).
     rpcUrl: (env.FLOP_RPC_URL ?? DEFAULT_RPC_URL).replace(/\/$/, ""),
+    // Other FLOP RPC nodes (public https, comma separated) that claim-basis proofs ask to confirm each cited block.
+    crossRpcUrls: String(env.FLOP_CROSS_RPC_URLS ?? "").split(",").map((u) => u.trim()).filter(Boolean).map((u) => publicHttpsUrl(u)).filter((r) => r.ok).map((r) => r.url).slice(0, MAX_CROSS_RPCS),
+    claimBasisMaxConcurrent: Number(env.CLAIM_BASIS_MAX_CONCURRENT ?? 2),
+    // false: refuse caller-supplied RPC urls (rpc_url, rpc_urls, --rpc2) so a public instance never connects to hosts chosen by a caller.
+    allowUserRpcUrls: env.ALLOW_USER_RPC_URLS !== "0",
     headCacheMs: Number(env.HEAD_CACHE_MS ?? DEFAULT_HEAD_CACHE_MS),
     rpcTimeoutMs: Number(env.RPC_TIMEOUT_MS ?? 5_000),
     // How often stored alert state is refreshed by a polling server; kept even when this process does not poll.
@@ -151,11 +158,58 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     return citeVouchers(valid[0], { rpc: chainRpc, now, receipts: list });
   }
 
-  /** Verifies a citation object; online checks use this app's RPC unless offline. Never throws on a bad citation. */
-  async function verify(citation, { offline = false, rpcUrl = null } = {}) {
+  /**
+   * Verifies a citation object (balance, voucher or claim-basis); online checks use this app's RPC unless offline.
+   * Never throws on a bad citation. Claim-basis citations are also checked against the configured cross-check
+   * nodes (FLOP_CROSS_RPC_URLS) and any `rpcUrls` given; `requireSources` says how many distinct hosts must confirm.
+   */
+  async function verify(citation, { offline = false, rpcUrl = null, rpcUrls = [], requireSources = 1 } = {}) {
+    if (rpcUrl && !offline) { const u = publicHttpsUrl(rpcUrl); if (!u.ok) throw new Error(`rpc url ${String(rpcUrl).slice(0, 80)}: ${u.error}`); if (config.allowUserRpcUrls === false) throw new Error(USER_RPC_REFUSED); }
     const rpc = offline ? null : rpcUrl ? createRpc({ rpcUrl, fetchImpl, timeoutMs: 10_000 }) : chainRpc;
+    if (citation?.schema === CLAIM_BASIS_SCHEMA) {
+      const extra = offline ? [] : crossRpcsFrom(rpcUrls);
+      const rpcs = offline ? [] : [rpc, ...(rpcUrl ? [] : configCrossRpcs()), ...extra];
+      return verifyClaimBasis(citation, { rpcs, offline, requireSources: Number.isInteger(requireSources) ? Math.min(Math.max(requireSources, 1), MAX_CROSS_RPCS + 1) : 1 });
+    }
     return verifyCitation(citation, { rpc, offline });
   }
+
+  const USER_RPC_REFUSED = "this server does not accept caller-supplied rpc urls (ALLOW_USER_RPC_URLS=0)";
+  const configCrossRpcs = () => (config.crossRpcUrls ?? []).map((u) => createRpc({ rpcUrl: u, fetchImpl, timeoutMs: 10_000 }));
+  /** Validated clients for user-supplied RPC URLs (public https only). Throws on a bad one. */
+  function crossRpcsFrom(urls) {
+    const list = (Array.isArray(urls) ? urls : String(urls ?? "").split(",")).map((u) => String(u).trim()).filter(Boolean);
+    if (list.length && config.allowUserRpcUrls === false) throw new Error(USER_RPC_REFUSED);
+    if (list.length > MAX_CROSS_RPCS) throw new Error(`at most ${MAX_CROSS_RPCS} extra RPC urls`);
+    return list.map((u) => {
+      const r = publicHttpsUrl(u);
+      if (!r.ok) throw new Error(`rpc url ${u.slice(0, 80)}: ${r.error}`);
+      return createRpc({ rpcUrl: r.url, fetchImpl, timeoutMs: 10_000 });
+    });
+  }
+
+  /**
+   * Claim basis (0.9.0): K finalized voucher samples (windowed minimum), optional proven FLOPCLAIM remarks
+   * (bind / pledge), cross-checked on other nodes when configured. Throws on bad input, a refusal or RPC failure.
+   * Heavier than prove_vouchers (about 5 RPC requests per sample), so at most `claimBasisMaxConcurrent` run at once.
+   */
+  let claimInflight = 0;
+  async function proveClaimBasis(addressParam = "", { samples, spacing, remarks = [], rpcUrls = [] } = {}) {
+    if (config.demo) throw new Error("demo mode: no chain read, so no proof");
+    const { valid, invalid } = parseAddressList(addressParam, { max: 1 });
+    if (invalid.length) throw new Error(`not a valid SS58 address: ${invalid[0].address} (${invalid[0].reason})`);
+    if (valid.length !== 1) throw new Error("give exactly one SS58 address");
+    const hints = (Array.isArray(remarks) ? remarks : String(remarks ?? "").split(",")).map((r) => String(r).trim()).filter(Boolean);
+    const cross = [...configCrossRpcs(), ...crossRpcsFrom(rpcUrls)].slice(0, MAX_CROSS_RPCS);
+    if (claimInflight >= Math.max(1, config.claimBasisMaxConcurrent ?? 2)) throw new Error("busy: too many claim-basis proofs in flight; retry shortly");
+    claimInflight++;
+    try {
+      return await citeClaimBasis(valid[0], { rpc: chainRpc, crossRpcs: cross, now, samples: samples ?? undefined, spacing: spacing ?? undefined, remarks: hints });
+    } finally { claimInflight--; }
+  }
+
+  /** Builds a FLOPCLAIM remark payload for the account holder to submit themselves. Pure; no network. */
+  function claimRemark(args = {}) { return buildClaimRemark(args); }
 
   const historyFile = join(config.dataDir, "faucet-history.json");
   let history = [];
@@ -895,6 +949,26 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
         try { return send(res, 200, await proveVouchers(url.searchParams.get("address") ?? "", { receipts: url.searchParams.get("receipts") ?? "" })); }
         catch (e) { return send(res, /SS58|address|receipt/.test(String(e?.message)) ? 400 : 502, { error: String(e?.message ?? e), proof: null }); }
       }
+      if (url.pathname === "/api/prove-claim-basis") {
+        try {
+          const q = url.searchParams;
+          return send(res, 200, await proveClaimBasis(q.get("address") ?? "", {
+            samples: q.get("samples") ? Number(q.get("samples")) : undefined,
+            spacing: q.get("spacing") ? Number(q.get("spacing")) : undefined,
+            remarks: q.get("remarks") ?? "",
+            rpcUrls: q.get("rpc2") ?? "",
+          }));
+        } catch (e) {
+          const m = String(e?.message ?? e);
+          return send(res, /^busy/.test(m) ? 503 : /SS58|address|samples|spacing|remark hint|at most|rpc url|exactly one|caller-supplied/.test(m) ? 400 : 502, { error: m, proof: null });
+        }
+      }
+      if (url.pathname === "/api/claim-remark") {
+        try {
+          const q = url.searchParams;
+          return send(res, 200, claimRemark({ action: q.get("action") ?? "", evm_address: q.get("evm_address") ?? "", evm_chain_id: q.get("evm_chain_id") ?? "", nonce: q.get("nonce") ?? "", contract: q.get("contract") || undefined, note_id: q.get("note_id") || undefined, genesis: q.get("genesis") || undefined }));
+        } catch (e) { return send(res, 400, { error: String(e?.message ?? e) }); }
+      }
       if (url.pathname === "/api/head") return send(res, 200, await provenance(url.searchParams.get("tool") || null));
       if (url.pathname === "/api/health") return send(res, 200, { ok: true, samples: history.length });
       if (url.pathname.startsWith("/api/")) return send(res, 404, { error: "not found" });
@@ -938,6 +1012,8 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     dataPath,
     proveBalances,
     proveVouchers,
+    proveClaimBasis,
+    claimRemark,
     verify,
     get fetches() { return { ...fetches }; },
     get alertState() { return alertState; },

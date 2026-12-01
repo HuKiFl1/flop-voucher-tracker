@@ -15,6 +15,7 @@ import { createApp, defaultConfig } from "../server/app.mjs";
 import { parseAddressList } from "./ss58.mjs";
 import { presentCheckWallet } from "./check-wallet.mjs";
 import { withProvenance, provenanceFor, unknownHead } from "./provenance.mjs";
+import { publicHttpsUrl } from "./claim-basis.mjs";
 
 export { provenanceFor };
 
@@ -65,8 +66,8 @@ export function parseSince(since) {
 }
 
 export const CORE_TOOL_NAMES = ["check_wallet", "get_vouchers", "refill_status", "recent_alerts", "sponsored_sessions"];
-/** Storage-proof tools (0.7.0): registered when the app exposes proveBalances() and verify(). */
-export const PROOF_TOOL_NAMES = ["prove_balance", "prove_vouchers", "verify_citation"];
+/** Storage-proof tools (0.7.0; prove_claim_basis and claim_remark 0.9.0): registered when the app exposes proveBalances() and verify(). */
+export const PROOF_TOOL_NAMES = ["prove_balance", "prove_vouchers", "verify_citation", "prove_claim_basis", "claim_remark"];
 
 /**
  * Optional sibling modules, loaded only if present. Expected (any one export is enough):
@@ -346,22 +347,58 @@ function registerProof(server, app) {
     return answer(app, "prove_vouchers", async () => ({ citation: await app.proveVouchers(a.address, { receipts: receipts ?? [] }) }));
   });
 
+  const claimOn = typeof app?.proveClaimBasis === "function";
+  if (claimOn) server.registerTool("prove_claim_basis", {
+    title: "Prove claim basis",
+    description: "How much can this FLOP account safely stand behind, and which EVM address speaks for it? Read-only sizing input for anything that wants to claim against an account's future voucher proceeds (a claim market, a lender, an agent). Returns a claim-basis citation: `samples` voucher citations (prove_vouchers) at K FINALIZED blocks spaced `spacing` blocks apart (AlephBFT, reorg depth 0), a `basis` recomputed from them (per leg latest/min/max; the sizing figure is the MINIMUM Agent balance over the window, vouchers on hold never added), and optional `remarks`: finalized system.remark extrinsics signed by this account that carry a FLOPCLAIM payload (bind: an EVM address speaks for the account; pledge: a note id), each proven against the block's extrinsics_root. `binding` is the bind in force at the newest sample; `liens` are pledges in block-dated order (block number, extrinsic index). Remark hints are never trusted: each is proven or listed in remark_hints_rejected. Other nodes confirm every block when FLOP_CROSS_RPC_URLS or `rpc_urls` is set. Nothing on FLOP locks a voucher, so this proves a quantity and control, not that the proceeds are unpledged elsewhere. Verify with verify_citation. Read-only; keyless.",
+    inputSchema: {
+      address: z.string().describe("SS58 wallet address of the earning account"),
+      samples: z.number().int().min(1).max(8).optional().describe("How many finalized blocks to sample (default 5)"),
+      spacing: z.number().int().min(1).max(1000000).optional().describe("Blocks between samples (default 600, about 10 minutes)"),
+      remarks: z.array(z.string()).max(16).optional().describe("Remark hints as \"<block number or hash>:<extrinsic index>\"; each is proven or rejected"),
+      rpc_urls: z.array(z.string().url()).max(3).optional().describe("Extra public https FLOP RPC nodes asked to confirm every cited block (distinct hosts only)"),
+    },
+    annotations: READ_ONLY,
+  }, async ({ address, samples, spacing, remarks, rpc_urls }) => {
+    const a = requireAddress(address);
+    if (!a.ok) return fail(a.error, { address: a.address });
+    return answer(app, "prove_claim_basis", async () => ({ citation: await app.proveClaimBasis(a.address, { samples, spacing, remarks: remarks ?? [], rpcUrls: rpc_urls ?? [] }) }));
+  });
+
+  const remarkOn = typeof app?.claimRemark === "function";
+  if (remarkOn) server.registerTool("claim_remark", {
+    title: "Build a claim remark",
+    description: "Builds the payload of a FLOPCLAIM remark (action bind or pledge) for the account holder to submit THEMSELVES as system.remark_with_event from their own wallet. A finalized, included extrinsic from the account is what proves control; prove_claim_basis then reads it back when given its \"<block>:<index>\". Returns the payload hex, the call data hex and the parsed fields. No network; this tool never signs, sends or holds a key.",
+    inputSchema: {
+      action: z.enum(["bind", "pledge"]).describe("bind: an EVM address speaks for this account. pledge: this account pledged a note"),
+      evm_address: z.string().describe("0x 20-byte EVM address"),
+      evm_chain_id: z.number().int().min(0).describe("EVM chain id (HyperEVM testnet is 998)"),
+      nonce: z.number().int().min(0).describe("Your own counter so each remark is unique"),
+      contract: z.string().optional().describe("0x 20-byte verifying contract (default all zero)"),
+      note_id: z.string().optional().describe("0x 32-byte note id (pledge only)"),
+      genesis: z.string().optional().describe("0x 32-byte genesis hash (default FLOP Testnet)"),
+    },
+    annotations: READ_ONLY,
+  }, async (a) => answer(app, "claim_remark", async () => app.claimRemark(a)));
+
   server.registerTool("verify_citation", {
     title: "Verify citation",
-    description: "Checks a storage-proof citation (from prove_balance / prove_vouchers, the `prove` / `prove-vouchers` CLI, or GET /api/prove / /api/prove-vouchers). For voucher citations it also recomputes the voucher summary from the proven items: the instrument set must be complete, each receipt must pay the cited account and be counted once, and the summary must match exactly. Offline: the header fields must hash to block.hash, each storage key is re-derived, and the proof must give each value under block.state_root. Online (unless offline=true): re-fetches the header by hash and confirms genesis, the canonical hash at that height, and that the block is finalized. Verdict: valid | invalid | proof_valid_finality_unchecked | not_finalized_on_node. The answer is about the cited block, never the current state. Read-only.",
+    description: "Checks a storage-proof citation (from prove_balance / prove_vouchers / prove_claim_basis, the `prove` / `prove-vouchers` / `prove-claim-basis` CLI, or GET /api/prove / /api/prove-vouchers / /api/prove-claim-basis). For claim-basis citations it verifies every sample on its own, recomputes the basis from the samples (order independent), proves every remark's inclusion and signer, recomputes binding and liens, and asks each node about every cited block (require_sources: how many distinct nodes must confirm). For voucher citations it also recomputes the voucher summary from the proven items: the instrument set must be complete, each receipt must pay the cited account and be counted once, and the summary must match exactly. Offline: the header fields must hash to block.hash, each storage key is re-derived, and the proof must give each value under block.state_root. Online (unless offline=true): re-fetches the header by hash and confirms genesis, the canonical hash at that height, and that the block is finalized. Verdict: valid | invalid | proof_valid_finality_unchecked | not_finalized_on_node. The answer is about the cited block, never the current state. Read-only.",
     inputSchema: {
       citation: z.union([z.string(), z.record(z.string(), z.any())]).describe("The citation object, or its JSON text"),
       offline: z.boolean().optional().describe("Skip the RPC checks (finality stays unchecked)"),
-      rpc_url: z.string().url().optional().describe("Another https FLOP RPC to check finality against (default: this server's FLOP_RPC_URL)"),
+      rpc_url: z.string().url().optional().describe("Another public https FLOP RPC to check finality against (default: this server's FLOP_RPC_URL)"),
+      rpc_urls: z.array(z.string().url()).max(3).optional().describe("Claim-basis citations only: extra public https nodes, each asked about every cited block (distinct hosts count once)"),
+      require_sources: z.number().int().min(1).max(4).optional().describe("Claim-basis citations only: how many distinct nodes must confirm every cited block for a valid verdict (default 1; use 2 for two independent RPCs)"),
     },
     annotations: READ_ONLY,
-  }, async ({ citation, offline, rpc_url }) => {
+  }, async ({ citation, offline, rpc_url, rpc_urls, require_sources }) => {
     const c = parseCitationArg(citation);
     if (!c.ok) return fail(c.error);
-    if (rpc_url && !/^https:\/\//.test(rpc_url)) return fail("rpc_url must be https");
-    return answer(app, "verify_citation", () => app.verify(c.citation, { offline: offline === true, rpcUrl: rpc_url ?? null }));
+    if (rpc_url) { const u = publicHttpsUrl(rpc_url); if (!u.ok) return fail(`rpc_url ${u.error}`); }
+    return answer(app, "verify_citation", () => app.verify(c.citation, { offline: offline === true, rpcUrl: rpc_url ?? null, rpcUrls: rpc_urls ?? [], requireSources: require_sources ?? 1 }));
   });
-  return PROOF_TOOL_NAMES.filter((n) => n !== "prove_vouchers" || vouchersOn);
+  return PROOF_TOOL_NAMES.filter((n) => (n !== "prove_vouchers" || vouchersOn) && (n !== "prove_claim_basis" || claimOn) && (n !== "claim_remark" || remarkOn));
 }
 
 function clipLeaderboard(board, limit) {

@@ -180,14 +180,16 @@ const ARGS = {
   referrals: { address: DEV.alice },
   prove_balance: { address: FX_PRESENT },
   prove_vouchers: { address: FX_PRESENT },
+  prove_claim_basis: { address: FX_PRESENT, samples: 1 },
+  claim_remark: { action: "bind", evm_address: "0x" + "11".repeat(20), evm_chain_id: 998, nonce: 1 },
   verify_citation: { citation: FX, offline: true },
 };
 
-test("MCP: all twelve tools return provenance with block hash, state root, number, time and data path", async () => {
+test("MCP: all fourteen tools return provenance with block hash, state root, number, time and data path", async () => {
   const state = { mode: "finalized" };
   const app = setupApp(state);
   const { server, tools } = await createTrackerMcpServer({ app, optional: {} });
-  assert.equal(tools.length, 12);
+  assert.equal(tools.length, 14);
   const [ct, st] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "t", version: "0" });
   await Promise.all([server.connect(st), client.connect(ct)]);
@@ -216,7 +218,7 @@ test("MCP: all twelve tools return provenance with block hash, state root, numbe
     assert.equal(pb.citation.block.hash, HASH_F);
     assert.equal(pb.citation.items[1].decoded.free, FX.items[1].decoded.free);
   } finally { await client.close(); await server.close(); }
-  assert.ok(state.methods.filter((m) => m === "chain_getFinalizedHead").length <= 4, "one head read serves the burst (plus the proof reads: prove_balance twice, prove_vouchers once)");
+  assert.ok(state.methods.filter((m) => m === "chain_getFinalizedHead").length <= 6, "one head read serves the burst (plus the proof reads: prove_balance twice, prove_vouchers once, prove_claim_basis twice: its own head and its one sample)");
 });
 
 test("MCP: RPC down gives an explicit unknown provenance and the tool still answers", async () => {
