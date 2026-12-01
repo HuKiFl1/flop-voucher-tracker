@@ -31,10 +31,16 @@ import {
 import { DEMO_DASHBOARD_SEEDS, demoAlertEvents } from "../src/demo-fixtures.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const ROOT_DOCS = {
+  "/llms.txt": { file: "llms.txt", type: "text/plain; charset=utf-8" },
+  "/AGENTS.md": { file: "AGENTS.md", type: "text/markdown; charset=utf-8" },
+  "/SKILL.md": { file: "SKILL.md", type: "text/markdown; charset=utf-8" },
+};
+
 
 export function defaultConfig(env = process.env) {
   return {
-    host: env.HOST ?? "127.0.0.1",
+    host: env.HOST ?? (env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1"),
     port: Number(env.PORT ?? 8787),
     faucetUrl: (env.FLOP_FAUCET_URL ?? "https://faucet.flop.network").replace(/\/$/, ""),
     voucherApi: (env.FLOP_VOUCHER_API ?? "https://flopmesh.com/api/vouchers").replace(/\/$/, ""),
@@ -733,6 +739,13 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
       if (url.pathname.startsWith("/api/")) return send(res, 404, { error: "not found" });
     } catch (e) {
       return send(res, 502, { error: "upstream failed", detail: String(e?.message ?? e) });
+    }
+    // Repo-root agent docs, so a hosted copy can be discovered at /llms.txt and friends.
+    const rootDoc = ROOT_DOCS[url.pathname];
+    if (rootDoc) {
+      const file = join(ROOT, rootDoc.file);
+      if (!file.startsWith(ROOT) || !existsSync(file) || !statSync(file).isFile()) return send(res, 404, "not found", "text/plain");
+      return send(res, 200, readFileSync(file, "utf8"), rootDoc.type);
     }
     // static
     let rel = normalize(decodeURIComponent(url.pathname)).replace(/^(\.\.[/\\])+/, "");

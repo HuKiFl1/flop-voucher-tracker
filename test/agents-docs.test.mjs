@@ -1,0 +1,76 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createApp, defaultConfig } from "../server/app.mjs";
+import { CORE_TOOL_NAMES, OPTIONAL_MODULES } from "../src/mcp.mjs";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const agents = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
+const skill = readFileSync(new URL("../SKILL.md", import.meta.url), "utf8");
+const skillCopy = readFileSync(new URL("../skills/flop-voucher-tracker/SKILL.md", import.meta.url), "utf8");
+
+const CLI_SUBCOMMANDS = ["check", "alerts", "starter-slots", "leaderboard", "ref", "referrals", "mcp"];
+
+test("SKILL.md frontmatter has name and description, and the skills/ copy matches", () => {
+  assert.equal(skill, skillCopy);
+  assert.match(skill, /^---\nname: flop-voucher-tracker\n/);
+  const desc = skill.match(/^description:\s*(.+)$/m);
+  assert.ok(desc, "SKILL.md needs a description in the YAML frontmatter");
+  assert.match(desc[1], /voucher|refill|starter|referral/i);
+  assert.match(desc[1], /when/i);
+});
+
+test("AGENTS.md stays in sync with CLI help subcommands", () => {
+  const help = execFileSync(process.execPath, ["src/cli.mjs", "--help"], { cwd: root, encoding: "utf8" });
+  for (const cmd of CLI_SUBCOMMANDS) {
+    assert.match(help, new RegExp(`flop-voucher-tracker ${cmd}\\b`));
+    assert.match(agents, new RegExp(`\`${cmd}\`|flop-voucher-tracker ${cmd}\\b`));
+  }
+});
+
+test("AGENTS.md lists every MCP tool", () => {
+  const tools = [...CORE_TOOL_NAMES, ...Object.values(OPTIONAL_MODULES).map((s) => s.tool.name)];
+  assert.deepEqual(tools, ["get_vouchers", "refill_status", "recent_alerts", "starter_slots", "leaderboard", "referral_link", "referrals"]);
+  for (const name of tools) {
+    assert.match(agents, new RegExp("`" + name + "`"));
+  }
+});
+
+test("defaultConfig binds localhost unless production, and HOST wins", () => {
+  assert.equal(defaultConfig({}).host, "127.0.0.1");
+  assert.equal(defaultConfig({ NODE_ENV: "production" }).host, "0.0.0.0");
+  assert.equal(defaultConfig({ NODE_ENV: "production", HOST: "127.0.0.1" }).host, "127.0.0.1");
+});
+
+test("HTTP server serves /llms.txt, /AGENTS.md and /SKILL.md from the repo root", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fvt-docs-"));
+  mkdirSync(join(dir, "web"), { recursive: true });
+  writeFileSync(join(dir, "web/index.html"), "<!doctype html><title>t</title>");
+  const app = createApp({
+    ...defaultConfig({}),
+    port: 0, pollMs: 0, alertPollMs: 0,
+    dataDir: join(dir, "data"), webDir: join(dir, "web"),
+  }, { fetchImpl: async () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }) });
+  const addr = await app.start();
+  try {
+    const base = `http://127.0.0.1:${addr.port}`;
+    const llms = await fetch(`${base}/llms.txt`);
+    assert.equal(llms.status, 200);
+    assert.match(await llms.text(), /FLOP Voucher Tracker/);
+    const agentsRes = await fetch(`${base}/AGENTS.md`);
+    assert.equal(agentsRes.status, 200);
+    assert.match(await agentsRes.text(), /flop-voucher-tracker check/);
+    const skillRes = await fetch(`${base}/SKILL.md`);
+    assert.equal(skillRes.status, 200);
+    assert.match(await skillRes.text(), /name: flop-voucher-tracker/);
+    const health = await fetch(`${base}/api/health`);
+    assert.equal(health.status, 200);
+    assert.equal((await health.json()).ok, true);
+  } finally {
+    await app.stop();
+  }
+});

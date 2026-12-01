@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.1
+
+- Agent-facing docs: repo-root `AGENTS.md` (commands, HTTP API, MCP configs, safety rules, failure modes), `SKILL.md` (short recipe; also at `skills/flop-voucher-tracker/SKILL.md`), and `llms.txt`.
+- `npx github:HuKiFl1/flop-voucher-tracker check <ss58>` works via the existing `flop-voucher-tracker` bin. README and AGENTS.md document the one-liner.
+- Hosting: `render.yaml` Blueprint for a free Render web service, a `Dockerfile`, and `docs/hosting.md`. In production (`NODE_ENV=production`) the server binds `0.0.0.0` unless `HOST` is set.
+- The HTTP server serves `/llms.txt`, `/AGENTS.md` and `/SKILL.md` from the repo root so a hosted copy is discoverable.
+- Tests assert CLI help subcommands and MCP tool names stay listed in `AGENTS.md`, and that the two `SKILL.md` copies match.
+
+
 ## 0.5.0
 
 - Public, keyless referral and voucher dashboard (default tab, also at `/dashboard`). No wallet connect.

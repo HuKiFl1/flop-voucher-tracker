@@ -1,0 +1,389 @@
+# FLOP Voucher Tracker
+
+A read-only, keyless dashboard, CLI and MCP server for FLOP Testnet Agent vouchers. It looks up public faucet, explorer and miner data; it never holds a key, never signs, and never claims or spends. Give it SS58 wallet addresses and it returns vouchers, idle FLOP, refill status, starter-session slots, a public leaderboard and referral links.
+
+Unofficial community tool, not affiliated with Flop Labs. Testnet FLOP has no monetary value.
+
+## When an agent should use this
+
+- Check Agent vouchers, idle FLOP and a fair-spend nudge for one or more wallets.
+- See whether the faucet is open and when a wallet's 10 FLOP refill unlocks.
+- List miners that still advertise a starter session before a first-grant spend.
+- Build a keyless `?ref=<sponsor>` first-session link, or inspect settled referrals.
+- Serve or call the HTTP API, or attach the stdio MCP server to an MCP client.
+
+Do not use this tool to claim faucet funds, open compute sessions, broadcast transactions, or handle seeds, private keys or keystore passwords.
+
+## Prerequisites
+
+- Node.js 22 or later (`engines.node` is `>=22`).
+- Network access to the public Testnet faucet, voucher index, explorer and miner lists (not needed for `ref`, or for `DEMO=1` demo data).
+- A built UI (`npm run build`) only if you will run the HTTP dashboard (`npm start` / `npm run demo`). The CLI and MCP server do not need a UI build.
+
+Examples below use the public Substrate development key **Alice**: `5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY`.
+
+## Commands
+
+From a checkout:
+
+```sh
+npm ci
+npm run build        # Arc UI page into web/dist (dashboard only)
+npm start            # http://127.0.0.1:8787  (live data)
+npm run demo         # demo data, no live wallet numbers needed
+```
+
+One-liner, no checkout (CLI and MCP). Omit devDependencies to skip the UI toolchain:
+
+```sh
+npx -y github:HuKiFl1/flop-voucher-tracker check 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
+NPM_CONFIG_OMIT=dev npx -y github:HuKiFl1/flop-voucher-tracker check 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
+```
+
+Equivalent forms, once the package is installed:
+
+```sh
+npx -y -p github:HuKiFl1/flop-voucher-tracker flop-voucher-tracker check 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
+flop-voucher-tracker check 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
+node src/cli.mjs check 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
+```
+
+`npx github:HuKiFl1/flop-voucher-tracker <subcommand>` runs the `flop-voucher-tracker` bin. Pass the address after the subcommand, the same as the CLI.
+
+### CLI subcommands
+
+All subcommands print JSON on stdout (except `mcp`, which is stdio MCP or help). Exit `0` on success, `2` on usage or a bad address for `ref`. Read-only: none of them open a session or spend FLOP.
+
+```
+flop-voucher-tracker check <ss58>[,<ss58>...] [--others]
+flop-voucher-tracker alerts <ss58>[,<ss58>...]
+flop-voucher-tracker starter-slots [ss58][,<ss58>...] [--model <slug>] [--others]
+flop-voucher-tracker leaderboard [ss58][,<ss58>...]
+flop-voucher-tracker ref <ss58> [--origin <url>]
+flop-voucher-tracker referrals <ss58> [--newcomer <ss58>]
+flop-voucher-tracker mcp [--serve]
+```
+
+`--others` treats the addresses as not yours (skips the self-pay check between them). `TRACKER_ORIGIN` (or `--origin`) is the public origin used by `ref` (default `http://127.0.0.1:8787`).
+
+#### `check`
+
+Vouchers, faucet state and a spend nudge per wallet.
+
+```sh
+node src/cli.mjs check 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
+```
+
+```json
+{
+  "faucet": {
+    "state": "open",
+    "reasons": [],
+    "agent": {
+      "firstGrantFlop": 1,
+      "refillFlop": 10,
+      "rolling24hCapFlop": 10,
+      "cooldownSeconds": 86400,
+      "rolloverRequiresSpend": true,
+      "claimPath": "/v1/testnet/agent-claims"
+    },
+    "pendingGrants": 14
+  },
+  "accounts": [
+    {
+      "address": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+      "freeFlop": 9.81,
+      "agentVouchers": 38,
+      "nudge": {
+        "kind": "spend",
+        "message": "Spend on an independent miner; holding idle FLOP earns nothing.",
+        "maxFlop": 9.5,
+        "miner": "example-miner"
+      }
+    }
+  ],
+  "invalid": [],
+  "openStuckReports": 1
+}
+```
+
+Nudge `kind` is one of: `spend`, `starter`, `below_min`, `claim`, `no_miner`, `is_miner`.
+
+#### `alerts`
+
+One alert pass, cron-friendly. The first run records a baseline and later runs report what changed. Optional `ALERT_OUTPUTS=console,webhook=https://...,ntfy=https://ntfy.sh/<topic>`.
+
+```sh
+node src/cli.mjs alerts 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
+```
+
+```json
+{
+  "newEvents": [
+    {
+      "type": "refill_open",
+      "address": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+      "title": "Refill open",
+      "delivered": [{ "kind": "console", "ok": true }]
+    }
+  ],
+  "wallets": [
+    {
+      "address": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+      "agentVouchers": 38,
+      "freeFlop": 0.31,
+      "refill": {
+        "state": "open",
+        "label": "Refill open",
+        "opensAt": "2026-11-30T22:00:00.000Z",
+        "spend": "settled"
+      }
+    }
+  ]
+}
+```
+
+Refill `state` is one of: `cooldown`, `open`, `awaiting_settlement`, `needs_spend`, `no_grant`. Event types include `vouchers_minted`, `grant_received`, `session_timed_out`, `refill_open`, `refill_blocked`, `referral_settled`.
+
+#### `starter-slots`
+
+Which independent miners currently advertise a starter session. Optional address chooses a miner this wallet can cover. Never opens a session.
+
+```sh
+node src/cli.mjs starter-slots 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY --model qwen/qwen3-1.7b
+```
+
+```json
+{
+  "summary": { "advertised": 1, "recommended": 1 },
+  "notes": [],
+  "slots": [
+    {
+      "name": "example-starter",
+      "miner": "5FAKESECRET_q1r2s3t4u5v6w7x8y9z0",
+      "endpoint": "https://miner.example",
+      "model": "qwen/qwen3-1.7b",
+      "operator": "example.com",
+      "ready": true,
+      "waiting": 0,
+      "inProgress": 0,
+      "minEscrowFlop": 3.5,
+      "offerMinEscrowFlop": 3.5,
+      "starterMaxFlop": 0.9,
+      "status": "advertised",
+      "remainingCapacity": null,
+      "capacityPublished": false,
+      "recommended": true,
+      "note": null
+    }
+  ],
+  "accounts": []
+}
+```
+
+A 200 from an operator `/pick` is not a reservation. HTTP 402 at session open usually means today's places are taken (refunded in full at expiry).
+
+#### `leaderboard`
+
+Public Agent-voucher board: opt-in addresses plus wallets already visible on the Testnet explorer. Addresses are optional.
+
+```sh
+node src/cli.mjs leaderboard 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
+```
+
+```json
+{
+  "network": { "ok": true, "agentVouchers": 1234.5 },
+  "coverage": { "optIn": 1, "public": 20, "listed": 21 },
+  "movementWindow": { "from": "2026-11-29T22:00:00.000Z", "to": "2026-11-30T22:00:00.000Z" },
+  "warnings": [],
+  "rows": [
+    {
+      "rank": 1,
+      "rankDelta": 0,
+      "address": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+      "agentVouchers": 38,
+      "agentVouchersDelta": 9.5,
+      "settledSessions": 3,
+      "settledSessionsDelta": 1,
+      "referralsSettled": 2,
+      "referralsSettledDelta": 1,
+      "openSessions": 1,
+      "movement": "up",
+      "sources": ["opt-in", "explorer"],
+      "lastActivityAt": "2026-11-30T20:00:00.000Z"
+    }
+  ]
+}
+```
+
+#### `ref`
+
+Emit a `?ref=<sponsor>` first-session link. No network call.
+
+```sh
+node src/cli.mjs ref 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY --origin https://tracker.example
+```
+
+```json
+{
+  "ok": true,
+  "sponsor": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+  "link": "https://tracker.example/?ref=5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY&tab=first-session",
+  "origin": "https://tracker.example",
+  "steps": [
+    { "n": 1, "title": "Claim the Testnet faucet grant", "body": "…" },
+    { "n": 2, "title": "Pick a 3.5 FLOP miner, or an open starter slot", "body": "…" },
+    { "n": 3, "title": "Open the session as your own wallet", "body": "…" },
+    { "n": 4, "title": "Settle and earn the first voucher", "body": "…" }
+  ],
+  "readOnly": true
+}
+```
+
+The link is only a guide. A referral is settled from public transfers plus a first settled session, never from the click alone, and never for a self-referral.
+
+#### `referrals`
+
+Settled and pending referrals for a sponsor. Optional `--newcomer` inspects one pair.
+
+```sh
+node src/cli.mjs referrals 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
+```
+
+```json
+{
+  "readOnly": true,
+  "sponsor": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+  "link": { "ok": true, "link": "http://127.0.0.1:8787/?ref=5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY&tab=first-session" },
+  "windowMs": 604800000,
+  "minTransferFlop": 0.5,
+  "claims": [],
+  "bySponsor": { "settled": 1, "pending": 0, "rejected": 0 },
+  "pairs": [
+    {
+      "sponsor": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+      "newcomer": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+      "state": "settled",
+      "reason": null,
+      "source": "public",
+      "channel_id": null,
+      "settle_tx": null,
+      "transfer": { "at": "2026-11-30T20:00:00.000Z", "hash": "0xdemo", "amountFlop": 3.5 }
+    }
+  ]
+}
+```
+
+The newcomer in this invented example is the public Substrate development key **Bob**: `5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty`.
+
+#### `mcp`
+
+Stdio MCP server. On a terminal it prints help and exits; MCP clients that pipe stdin get the server. Pass `--serve` to force stdio.
+
+```sh
+node src/cli.mjs mcp --help
+node bin/flop-voucher-tracker-mcp.mjs
+```
+
+## HTTP API
+
+The dashboard process (`npm start`) is a Node HTTP server: JSON under `/api/*`, the built Arc UI from `web/dist`, plus `/llms.txt`, `/AGENTS.md` and `/SKILL.md` from the repo root. Only `GET` and `HEAD` are accepted; other methods return `405` `{ "error": "read-only" }`. Responses are cached for 15–30 s (issue search for 15 min). Upstream failures return `502`.
+
+| Route | Returns |
+| --- | --- |
+| `GET /api/overview?address=a,b&own=1` | Everything the wallets page shows (faucet, vouchers, nudges, miners, reports) |
+| `GET /api/faucet` | Faucet state, reasons, agent lane, cap, 24h uptime, recent state changes |
+| `GET /api/miners` | Merged miner list and operator concentration |
+| `GET /api/reports` | Stuck-claim issue reports from `flop-labs/network` |
+| `GET /api/alerts?address=a,b&since=<ms>` | Refill status per wallet and recent alert events (newest first). Hook and topic URLs are masked |
+| `GET /api/starter-slots?address=a&model=` | Advertised starter sessions and an optional per-wallet choice. Never opens a session |
+| `GET /api/leaderboard?address=a,b` | Public Agent-voucher leaderboard |
+| `GET /api/referral-link?sponsor=a&origin=` | Keyless `?ref=` URL and first-session steps |
+| `GET /api/referrals?sponsor=a&newcomer=b` | Settled and pending referrals |
+| `GET /api/dashboard?address=a&ref=&origin=` | Public dashboard snapshot |
+| `GET /api/health` | `{ "ok": true, "samples": <faucet history length> }` |
+
+`own=0` is the HTTP equivalent of `--others`. Default bind is `127.0.0.1:8787`. In production (`NODE_ENV=production`) the process binds `0.0.0.0` unless `HOST` is set. Platforms such as Render also set `PORT`.
+
+## MCP server
+
+A stdio MCP server built with the official TypeScript SDK. It never starts the HTTP listener, never signs, claims or spends, and never asks for a key. Every tool is annotated `readOnlyHint`.
+
+### Claude Desktop
+
+Add this to the `mcpServers` object in Claude Desktop's config (`Claude → Settings → Developer → Edit Config`):
+
+```json
+{
+  "mcpServers": {
+    "flop-voucher-tracker": {
+      "command": "npx",
+      "args": ["-y", "-p", "github:HuKiFl1/flop-voucher-tracker", "flop-voucher-tracker-mcp"]
+    }
+  }
+}
+```
+
+From a local checkout, use `"command": "node"` and `"args": ["./bin/flop-voucher-tracker-mcp.mjs"]`, with the checkout as the command's working directory.
+
+### Cursor
+
+In Cursor, open **Settings → MCP** and add the same server. A project-level `.cursor/mcp.json` looks like this:
+
+```json
+{
+  "mcpServers": {
+    "flop-voucher-tracker": {
+      "command": "npx",
+      "args": ["-y", "-p", "github:HuKiFl1/flop-voucher-tracker", "flop-voucher-tracker-mcp"]
+    }
+  }
+}
+```
+
+### Generic stdio clients
+
+Any MCP client that can spawn a stdio process:
+
+```json
+{
+  "command": "npx",
+  "args": ["-y", "-p", "github:HuKiFl1/flop-voucher-tracker", "flop-voucher-tracker-mcp"]
+}
+```
+
+Or, from a checkout: `"command": "node"`, `"args": ["bin/flop-voucher-tracker-mcp.mjs"]`, working directory set to the checkout. Optional `DEMO=1` in the environment serves invented demo data (public dev keys only).
+
+### Tools
+
+| Tool | Arguments | Returns |
+| --- | --- | --- |
+| `get_vouchers` | `address` (SS58, required) | Agent vouchers, idle FLOP and miner-fee vouchers for one wallet |
+| `refill_status` | `address` (required) | Faucet refill state: `cooldown`, `open`, `awaiting_settlement`, `needs_spend`, or `no_grant` |
+| `recent_alerts` | `address` (required), `since?` (unix ms or ISO-8601) | Alerts this tracker has already recorded for that wallet. Same source as `GET /api/alerts` |
+| `starter_slots` | `address?`, `model?` | Advertised starter sessions and an optional per-wallet choice. Never opens a session |
+| `leaderboard` | `address?`, `limit?` (1–100) | Public ranking by Agent vouchers, observed settled sessions and referrals settled |
+| `referral_link` | `address` (sponsor, required), `origin?` | A keyless `?ref=<sponsor>` URL and the four newcomer steps |
+| `referrals` | `address` (sponsor, required), `newcomer?` | Settled and pending referrals attributed from public transfers |
+
+This release registers all seven tools. Each tool returns a JSON text payload. Invalid addresses fail without hitting the network.
+
+## Safety rules
+
+- **Keyless.** The tracker never asks for, stores, or handles a private key, seed, mnemonic, keystore or password.
+- **Read-only.** It never signs, claims, broadcasts, or opens a compute session. The spend command it may *show* is a template for you to run with your own tooling.
+- **HTTP is GET/HEAD only.**
+- **Fair-spend checks** (this tool's own conservative rules, not official FLOP terms): no self-pay; no paying between addresses you track (unless `--others` / `own=0`); no paying an operator you run (`OWN_OPERATORS`); no wash loops (do not pay back a miner that paid you in the last 7 days).
+- Wallet addresses you type into the page stay in the browser; the server only forwards them to the public voucher index.
+
+## Failure modes
+
+- **Faucet 503s.** `/health` or `/limits` may answer 503 (often `faucet_busy`). The tracker still reads any JSON body and folds it into faucet state (`open`, `degraded`, `closed`, `unreachable`). Open stuck-claim issues on `flop-labs/network` are listed next to that state, because the faucet can report `open` while claims still stick.
+- **Explorer 503s.** Testnet explorer pages (`/api/accounts/…/transactions`, `/api/sessions`, `/api/transactions`) sometimes return 503 (for example "Era-T reader unavailable"), especially on large pages. The tracker honours `Retry-After`, reuses the last good cache when one exists, and marks the result stale. It does **not** query a chain RPC itself, so refill estimates and explorer-backed boards may lag until the explorer recovers. Voucher totals from the community voucher index can still succeed independently.
+- **`agent_spend_missing`.** The 10 FLOP refill unlocks only after the previous grant has a settled spend on an independent miner. If the grant is still idle, or a session timed out and refunded, the next claim can be refused with `agent_spend_missing`. Refill state shows `needs_spend`. A settled starter or regular session clears it.
+- **Starter 402.** A live `/pick` of 200 is not a reserved slot. Session open may still return HTTP 402 when that day's starter places are taken; the open is refunded in full at expiry. Ask again immediately before opening, with your own tooling.
+
+## Hosted copy
+
+A free Render web service is the intended host for a public dashboard (see `render.yaml` and `docs/hosting.md`). A `Dockerfile` is included for the same Node process on Fly, Railway or any container host. Do not treat Vercel or Cloudflare Pages as a drop-in: this is a long-running Node server with a writable `DATA_DIR`, not a static site. After deploy, set `TRACKER_ORIGIN` to the public https URL so referral links point at the hosted copy.

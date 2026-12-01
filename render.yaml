@@ -1,0 +1,20 @@
+# Blueprint for a free Render web service.
+# This file does not deploy anything by itself. See docs/hosting.md.
+# https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: flop-voucher-tracker
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: node server/index.mjs
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      # After the first deploy, set TRACKER_ORIGIN in the Render dashboard
+      # to the public https://…onrender.com origin so referral links work.

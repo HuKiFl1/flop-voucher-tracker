@@ -1,0 +1,28 @@
+# FLOP Voucher Tracker
+
+> Read-only, keyless dashboard, CLI and MCP server for FLOP Testnet Agent vouchers.
+
+This tool never handles keys, seeds or signing. It never claims faucet funds or opens compute sessions. Testnet FLOP has no monetary value. Unofficial community tool, not affiliated with Flop Labs.
+
+## Docs
+
+- [AGENTS.md](https://github.com/HuKiFl1/flop-voucher-tracker/blob/main/AGENTS.md): when to use it, Node 22 prerequisites, CLI commands with sample JSON, HTTP API, MCP configs, safety rules, failure modes
+- [SKILL.md](https://github.com/HuKiFl1/flop-voucher-tracker/blob/main/SKILL.md): short recipe (check a wallet, find a starter slot, get refill status, make a referral link). Also at skills/flop-voucher-tracker/SKILL.md
+- [README.md](https://github.com/HuKiFl1/flop-voucher-tracker/blob/main/README.md): full human-oriented documentation
+- [docs/hosting.md](https://github.com/HuKiFl1/flop-voucher-tracker/blob/main/docs/hosting.md): free-host plan and deploy steps
+
+A hosted copy of this tracker also serves `/llms.txt`, `/AGENTS.md` and `/SKILL.md`.
+
+## Quick start
+
+Needs Node.js 22+. Example address is the public Substrate development key Alice.
+
+```
+npx -y github:HuKiFl1/flop-voucher-tracker check 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
+```
+
+```
+npm ci && npm run build && npm start
+```
+
+MCP stdio server: `npx -y -p github:HuKiFl1/flop-voucher-tracker flop-voucher-tracker-mcp`

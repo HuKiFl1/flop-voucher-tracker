@@ -23,6 +23,29 @@ A read-only dashboard and CLI for FLOP Testnet agents. It shows:
 
 > Unofficial community tool, not affiliated with Flop Labs. Testnet FLOP has no monetary value. Vouchers record Testnet activity; any future Mainnet rewards need separate terms. Screenshots use demo data: public Substrate development keys and invented numbers.
 
+## For agents
+
+This repo ships machine-readable guides so an agent can discover and run the tracker without reading the whole README:
+
+- [AGENTS.md](AGENTS.md) — commands, HTTP API, MCP config, safety rules and failure modes
+- [SKILL.md](SKILL.md) — a short step-by-step skill (also at `skills/flop-voucher-tracker/SKILL.md`)
+- [llms.txt](llms.txt) — a brief index of those docs
+
+One-liner (Node 22+), using the public Substrate development key Alice as an example:
+
+```sh
+npx -y github:HuKiFl1/flop-voucher-tracker check 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
+```
+
+To skip devDependencies (Vite, Playwright, and the rest of the UI toolchain):
+
+```sh
+NPM_CONFIG_OMIT=dev npx -y github:HuKiFl1/flop-voucher-tracker check 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
+```
+
+A hosted dashboard can serve the same docs at `/llms.txt`, `/AGENTS.md` and `/SKILL.md`. See [docs/hosting.md](docs/hosting.md) to publish a free copy.
+
+
 ## Why another FLOP tool
 
 Several good community tools already exist. This one fills a different gap:
@@ -85,6 +108,8 @@ All `GET`, JSON, cached for 15–30 s (issue search for 15 min).
 | `/api/referral-link?sponsor=a&origin=` | keyless `?ref=` URL and first-session steps for one sponsor |
 | `/api/referrals?sponsor=a&newcomer=b` | settled and pending referrals attributed from public transfers and optional claim records |
 | `/api/dashboard?address=a&ref=` | public dashboard snapshot: voucher and referral series, leaderboards, miner and slot availability, faucet refill for a looked-up wallet, recent alerts, and a first-session CTA |
+| `/api/health` | `{ ok, samples }` liveness probe |
+| `/llms.txt`, `/AGENTS.md`, `/SKILL.md` | agent docs from the repo root |
 
 ### Referral links
 
@@ -306,12 +331,17 @@ src/demo-fixtures.mjs  offline fixtures (dev keys, invented numbers) for demo an
 src/alerts.mjs         pure alert logic: wallet activity, refill status, event diffs, outputs
 src/starter-slots.mjs  pure logic: starter policy, pick probes, capacity, chooseStarterMiner
 src/leaderboard.mjs    pure leaderboard logic: public wallet set, ranking, movement, rate-limit helpers
-src/cli.mjs            JSON CLI (check, alerts, starter-slots, leaderboard, mcp)
-src/mcp.mjs            stdio MCP server (official SDK): vouchers, refill, alerts, starter slots, leaderboard
+src/cli.mjs            JSON CLI (check, alerts, starter-slots, leaderboard, ref, referrals, mcp)
+src/mcp.mjs            stdio MCP server (official SDK): vouchers, refill, alerts, starter slots, leaderboard, referrals
 bin/flop-voucher-tracker-mcp.mjs  MCP stdio entry
 server/app.mjs         read-only proxy + cache + faucet history + static UI
 web/                   Vite + React page built only from Arc UI free components
 scripts/arc-add.mjs    vendors Arc free items from the public uiarc.dev registry
+AGENTS.md              agent-oriented commands, API, MCP config, safety and failure modes
+SKILL.md               short agent skill (copied at skills/flop-voucher-tracker/SKILL.md)
+llms.txt               short doc index for agents and hosted copies
+docs/hosting.md        free-host plan (Render) and Docker notes
+render.yaml            Render Blueprint for a free web service
 ```
 
 UI components are [Arc UI](https://uiarc.dev/) free components (MIT), vendored into `web/src/components/arc/` (unmodified except one reworded CSS comment) and listed in `web/arc.lock.json`.
