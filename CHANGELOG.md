@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0
+
+- MCP tool `check_wallet`: one-shot read-only view of a wallet (Agent vouchers, idle FLOP, faucet refill state, the recommended next step, and sponsored sessions when a log is present). Prefer this over calling `get_vouchers` and `refill_status` separately.
+- MCP tool `sponsored_sessions`, CLI `sponsored`, and `GET /api/sponsored?address=`: counted sponsored / referral sessions from an optional `agentwork.referral-settled/1` event log (the stable event published by xbtMelchizedek/agentwork sponsored sessions). Sponsor and newcomer may be SS58 or AccountId32.
+- Fail closed: if no event log is configured, the file is unreadable, or an event is not well-formed (`v` other than `agentwork.referral-settled/1`, `referral_settled` other than `true`, counted false, wrong net, bad addresses), no sessions are invented from transfers or claims. Set `REFERRAL_EVENTS` or place `DATA_DIR/referral-settled.json`. `DEMO=1` serves an invented event for the public Alice and eight development keys.
+- `npx -y github:HuKiFl1/flop-voucher-tracker mcp` starts the stdio MCP server (same as `flop-voucher-tracker mcp` and `flop-voucher-tracker-mcp`). Claude Desktop and Cursor config in AGENTS.md, SKILL.md and the README use that command.
+- CLI `check` now also prints refill state, `nextStep`, and any sponsored sessions for each wallet.
+- Still read-only and keyless: no claims, spends or signing.
+
+
+
 ## 0.5.1
 
 - Agent-facing docs: repo-root `AGENTS.md` (commands, HTTP API, MCP configs, safety rules, failure modes), `SKILL.md` (short recipe; also at `skills/flop-voucher-tracker/SKILL.md`), and `llms.txt`.

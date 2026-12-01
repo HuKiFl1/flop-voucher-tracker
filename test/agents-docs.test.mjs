@@ -13,7 +13,7 @@ const agents = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
 const skill = readFileSync(new URL("../SKILL.md", import.meta.url), "utf8");
 const skillCopy = readFileSync(new URL("../skills/flop-voucher-tracker/SKILL.md", import.meta.url), "utf8");
 
-const CLI_SUBCOMMANDS = ["check", "alerts", "starter-slots", "leaderboard", "ref", "referrals", "mcp"];
+const CLI_SUBCOMMANDS = ["check", "alerts", "starter-slots", "leaderboard", "ref", "referrals", "sponsored", "mcp"];
 
 test("SKILL.md frontmatter has name and description, and the skills/ copy matches", () => {
   assert.equal(skill, skillCopy);
@@ -34,7 +34,7 @@ test("AGENTS.md stays in sync with CLI help subcommands", () => {
 
 test("AGENTS.md lists every MCP tool", () => {
   const tools = [...CORE_TOOL_NAMES, ...Object.values(OPTIONAL_MODULES).map((s) => s.tool.name)];
-  assert.deepEqual(tools, ["get_vouchers", "refill_status", "recent_alerts", "starter_slots", "leaderboard", "referral_link", "referrals"]);
+  assert.deepEqual(tools, ["check_wallet", "get_vouchers", "refill_status", "recent_alerts", "sponsored_sessions", "starter_slots", "leaderboard", "referral_link", "referrals"]);
   for (const name of tools) {
     assert.match(agents, new RegExp("`" + name + "`"));
   }

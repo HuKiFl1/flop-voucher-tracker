@@ -254,3 +254,24 @@ export function demoAlertEvents(now = DEMO_NOW) {
     { id: "demo-vouchers", at: now - 8 * H, address: DEV.eight, type: "vouchers", severity: "info", title: "New Agent vouchers", message: "A first session settled and Agent vouchers increased.", delivered: [] },
   ];
 }
+
+
+/** Invented agentwork.referral-settled/1 event used by DEMO=1 when no event log is on disk. Public dev keys only. */
+export const DEMO_ALICE_ID32 = "0xd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d";
+export const DEMO_EIGHT_ID32 = "0x0808080808080808080808080808080808080808080808080808080808080808";
+
+export function demoReferralSettledEvents(now = DEMO_NOW) {
+  return [
+    {
+      v: "agentwork.referral-settled/1",
+      sponsor: DEMO_ALICE_ID32,
+      newcomer: DEMO_EIGHT_ID32,
+      channel: "0x" + "ab".repeat(32),
+      settleTx: "0x" + "cd".repeat(32),
+      net: "flop-testnet",
+      ask: "demo-ask-alice-eight",
+      final_at: now - 8 * H,
+      referral_settled: true,
+    },
+  ];
+}

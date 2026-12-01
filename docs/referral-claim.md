@@ -28,4 +28,4 @@ Required fields: `sponsor`, `newcomer`, `channel_id`, `settle_tx`. `sponsor` and
 - A claim with no matching public transfer is stored as `claimed_unverified` and does not increment **referrals settled**.
 - Signatures, if present, are kept as fields. This release does not verify them. Verification is reserved for when a sponsored-sessions profile publishes a key.
 
-This is the shape a later profile can emit so the tracker can read those events without a wire change here.
+This claim shape is still accepted as an optional confirmation of a settle_tx on the existing transfer-based attribution path (`docs/referral-claim.md` here). Counted sponsored sessions from agentwork are a separate, fail-closed path: see [sponsored-sessions.md](sponsored-sessions.md) for `agentwork.referral-settled/1`.

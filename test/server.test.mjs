@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp, defaultConfig } from "../server/app.mjs";
-import { DEV, demoFetch } from "../src/demo-fixtures.mjs";
+import { DEV, demoFetch, demoReferralSettledEvents } from "../src/demo-fixtures.mjs";
 
 function setup(state = {}, { now = () => Date.parse("2026-11-30T22:00:00Z"), config = {} } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "fvt-"));
@@ -356,5 +356,32 @@ test("http: GET /api/dashboard is read-only and /dashboard serves the UI", async
     const page = await fetch(`${base}/dashboard`);
     assert.equal(page.status, 200);
     assert.match(page.headers.get("content-type"), /html/);
+  });
+});
+
+
+test("http: GET /api/sponsored fails closed without a log, and lists events from a file", async () => {
+  const { app } = setup();
+  await withServer(app, async (base) => {
+    const missing = await (await fetch(`${base}/api/sponsored?address=${DEV.alice}`)).json();
+    assert.equal(missing.readOnly, true);
+    assert.equal(missing.available, false);
+    assert.equal(missing.reason, "no event log");
+    assert.deepEqual(missing.asSponsor, []);
+    assert.equal((await fetch(`${base}/api/sponsored`, { method: "POST" })).status, 405);
+  });
+
+  const evFile = join(mkdtempSync(join(tmpdir(), "fvt-ev-")), "referral-settled.json");
+  writeFileSync(evFile, JSON.stringify({ referral_events: demoReferralSettledEvents(Date.parse("2026-11-30T22:00:00Z")) }));
+  const { app: withLog } = setup({}, { config: { referralEventsPath: evFile } });
+  await withServer(withLog, async (base) => {
+    const hit = await (await fetch(`${base}/api/sponsored?address=${DEV.alice}`)).json();
+    assert.equal(hit.available, true);
+    assert.equal(hit.asSponsorCount, 1);
+    assert.equal(hit.asSponsor[0].newcomer, DEV.eight);
+    assert.equal(hit.asSponsor[0].v, "agentwork.referral-settled/1");
+    const bob = await (await fetch(`${base}/api/sponsored?address=${DEV.bob}`)).json();
+    assert.equal(bob.available, true);
+    assert.equal(bob.asSponsorCount, 0);
   });
 });

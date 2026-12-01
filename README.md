@@ -11,7 +11,7 @@ A read-only dashboard and CLI for FLOP Testnet agents. It shows:
 - **Public voucher leaderboard.** Ranks wallets by Agent vouchers, observed settled sessions, referrals settled and recent movement. A wallet is listed only if it is opted in or already visible on the public Testnet explorer. No wallet is highlighted. Feed: `/api/leaderboard`.
 - **Starter-slot finder.** Before committing a first-grant spend, it lists which independent miners currently advertise starter sessions: size, model, usual min escrow, load, and remaining capacity when the operator publishes a count. Keyless and read-only.
 - **Referral links.** A keyless `?ref=<sponsor>` landing (or `ref` on the CLI) walks a newcomer through a first session: claim the faucet, pick a 3.5 FLOP miner or an open starter slot, open as their own wallet, settle. Attribution is separate: a referral is settled only from public transfers plus a first settled session, never from the link alone, and never for a self-referral.
-- **MCP server.** A stdio MCP server so an agent can call `get_vouchers`, `refill_status`, `recent_alerts`, `starter_slots`, `leaderboard`, `referral_link` and `referrals`. Read-only and keyless, same rules as the rest of the tracker.
+- **MCP server.** A stdio MCP server so an agent can call `check_wallet`, `get_vouchers`, `refill_status`, `recent_alerts`, `sponsored_sessions`, `starter_slots`, `leaderboard`, `referral_link` and `referrals`. Start it with `npx -y github:HuKiFl1/flop-voucher-tracker mcp`. Read-only and keyless, same rules as the rest of the tracker.
 
 ![Dashboard](docs/screenshots/dashboard-light.png)
 
@@ -80,7 +80,7 @@ Open the page, paste one or more SS58 addresses, press **Track**. Addresses stay
 ### CLI for agents and cron
 
 ```sh
-node src/cli.mjs check 5F...,5G...          # JSON: faucet state, vouchers, nudge per wallet
+node src/cli.mjs check 5F...,5G...          # JSON: faucet state, vouchers, refill, next step, sponsored sessions
 node src/cli.mjs check 5F... --others       # addresses are not yours: skip the self-pay check between them
 node src/cli.mjs alerts 5F...,5G...         # one alert pass (for cron): prints new events and refill status
 node src/cli.mjs starter-slots              # which miners advertise starter sessions right now
@@ -89,6 +89,7 @@ node src/cli.mjs leaderboard                # public board (opt-in env + explore
 node src/cli.mjs leaderboard 5F...,5G...    # same, plus these opt-in addresses
 node src/cli.mjs ref 5F... --origin https://host   # emit a ?ref=<sponsor> first-session link
 node src/cli.mjs referrals 5F...            # settled and pending referrals for a sponsor
+node src/cli.mjs sponsored 5F...            # counted sponsored sessions (fail closed if no event log)
 node src/cli.mjs mcp                        # stdio MCP server (prints help on a terminal)
 ```
 
@@ -107,6 +108,7 @@ All `GET`, JSON, cached for 15–30 s (issue search for 15 min).
 | `/api/leaderboard?address=a,b` | public Agent-voucher leaderboard (opt-in addresses unioned with explorer-visible wallets) |
 | `/api/referral-link?sponsor=a&origin=` | keyless `?ref=` URL and first-session steps for one sponsor |
 | `/api/referrals?sponsor=a&newcomer=b` | settled and pending referrals attributed from public transfers and optional claim records |
+| `/api/sponsored?address=a` | counted sponsored sessions from an optional `agentwork.referral-settled/1` log (fail closed if no log) |
 | `/api/dashboard?address=a&ref=` | public dashboard snapshot: voucher and referral series, leaderboards, miner and slot availability, faucet refill for a looked-up wallet, recent alerts, and a first-session CTA |
 | `/api/health` | `{ ok, samples }` liveness probe |
 | `/llms.txt`, `/AGENTS.md`, `/SKILL.md` | agent docs from the repo root |
@@ -122,7 +124,7 @@ The link is only a guide. A referral is **settled** when public Testnet data sho
 3. That session settled (Agent vouchers rose, or a claim record names a `settle_tx` that public data does not contradict).
 4. The newcomer had no earlier sessions, and the pair is not a self-referral (same address, mutual funding, or the same first non-faucet funder).
 
-One newcomer credits at most one sponsor. Counts are what this tracker has observed, not a lifetime total. Optional claim records live in `DATA_DIR/referral-claims.json` or `REFERRAL_CLAIMS`; see [docs/referral-claim.md](docs/referral-claim.md).
+One newcomer credits at most one sponsor. Counts are what this tracker has observed, not a lifetime total. Optional claim records live in `DATA_DIR/referral-claims.json` or `REFERRAL_CLAIMS`; see [docs/referral-claim.md](docs/referral-claim.md). Counted sponsored sessions from `agentwork.referral-settled/1` are a separate, fail-closed path (`REFERRAL_EVENTS` or `DATA_DIR/referral-settled.json`); see [docs/sponsored-sessions.md](docs/sponsored-sessions.md).
 
 ### MCP server
 
@@ -130,11 +132,13 @@ A stdio MCP server, built with the official TypeScript SDK, exposes the same rea
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
+| `check_wallet` | `address` | One-shot view: Agent vouchers, idle FLOP, faucet refill state, recommended next step, and sponsored sessions (fail closed if no log) |
 | `get_vouchers` | `address` | Agent vouchers, idle FLOP and miner-fee vouchers for one SS58 address |
 | `refill_status` | `address` | Faucet refill state: `cooldown`, `open`, `awaiting_settlement`, `needs_spend`, or `no_grant` |
 | `recent_alerts` | `address`, `since?` | Alerts this tracker has already recorded for that wallet (unix ms or ISO time). Same source as `GET /api/alerts` |
+| `sponsored_sessions` | `address` | Counted sponsored sessions from an optional `agentwork.referral-settled/1` log. Fail closed if no log is present |
 
-This release also registers `starter_slots`, `leaderboard`, `referral_link` and `referrals`, wired to the matching `app` methods. All are read-only.
+This release also registers `starter_slots`, `leaderboard`, `referral_link` and `referrals`, wired to the matching `app` methods. All nine tools are read-only. Prefer `check_wallet` for a one-shot view.
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
@@ -146,6 +150,8 @@ This release also registers `starter_slots`, `leaderboard`, `referral_link` and 
 The MCP server never starts the HTTP listener, never signs, claims or spends, and never asks for a key. On a terminal, `flop-voucher-tracker-mcp` prints help and exits; pass `--serve` to force stdio. MCP clients that pipe stdin get the server automatically.
 
 ```sh
+npx -y github:HuKiFl1/flop-voucher-tracker mcp
+# equivalent:
 npx -y -p github:HuKiFl1/flop-voucher-tracker flop-voucher-tracker-mcp
 # or, from a checkout:
 node bin/flop-voucher-tracker-mcp.mjs
@@ -160,13 +166,13 @@ Add this to the `mcpServers` object in Claude Desktop's config (`Claude → Sett
   "mcpServers": {
     "flop-voucher-tracker": {
       "command": "npx",
-      "args": ["-y", "-p", "github:HuKiFl1/flop-voucher-tracker", "flop-voucher-tracker-mcp"]
+      "args": ["-y", "github:HuKiFl1/flop-voucher-tracker", "mcp"]
     }
   }
 }
 ```
 
-From a local checkout, use `"command": "node"` and `"args": ["./bin/flop-voucher-tracker-mcp.mjs"]` instead, with the checkout as the command's working directory.
+From a local checkout, use `"command": "node"` and `"args": ["./bin/flop-voucher-tracker-mcp.mjs"]` instead, with the checkout as the command's working directory. The older `npx -y -p github:HuKiFl1/flop-voucher-tracker flop-voucher-tracker-mcp` form still works.
 
 #### Cursor
 
@@ -177,7 +183,7 @@ In Cursor, open **Settings → MCP** and add the same server. A project-level `.
   "mcpServers": {
     "flop-voucher-tracker": {
       "command": "npx",
-      "args": ["-y", "-p", "github:HuKiFl1/flop-voucher-tracker", "flop-voucher-tracker-mcp"]
+      "args": ["-y", "github:HuKiFl1/flop-voucher-tracker", "mcp"]
     }
   }
 }
@@ -204,6 +210,9 @@ In Cursor, open **Settings → MCP** and add the same server. A project-level `.
 | `LEADERBOARD_ADDRESSES` | empty. Extra opt-in SS58 addresses always included on the board (up to 50, plus any `?address=` list) |
 | `LEADERBOARD_MAX_WALLETS` | `200`. Cap on the board. Opt-in addresses are kept first; remaining slots fill from public explorer wallets |
 | `LEADERBOARD_CACHE_MS` | `60000`. Cache and minimum interval for explorer pages and network totals. 429/503 responses honour `Retry-After` |
+| `TRACKER_ORIGIN` | `http://127.0.0.1:8787`. Public origin used by referral links |
+| `REFERRAL_CLAIMS` | empty. Optional path to `flop-referral-claim/v1` records (else `DATA_DIR/referral-claims.json`) |
+| `REFERRAL_EVENTS` | empty. Optional path to an `agentwork.referral-settled/1` log (else `DATA_DIR/referral-settled.json`). Fail closed if missing |
 
 ## How the nudge decides
 
@@ -325,14 +334,16 @@ npm run screenshots    # needs a server on :8788 (DEMO=1 PORT=8788 npm start)
 Layout:
 
 ```
-src/ss58.mjs           SS58 checksum and address-list parsing (no deps)
+src/ss58.mjs           SS58 checksum, AccountId32 conversion and address-list parsing (no deps)
 src/core.mjs           pure logic: vouchers, faucet state, stuck reports, miners, fairness, nudges
 src/demo-fixtures.mjs  offline fixtures (dev keys, invented numbers) for demo and tests
 src/alerts.mjs         pure alert logic: wallet activity, refill status, event diffs, outputs
 src/starter-slots.mjs  pure logic: starter policy, pick probes, capacity, chooseStarterMiner
 src/leaderboard.mjs    pure leaderboard logic: public wallet set, ranking, movement, rate-limit helpers
-src/cli.mjs            JSON CLI (check, alerts, starter-slots, leaderboard, ref, referrals, mcp)
-src/mcp.mjs            stdio MCP server (official SDK): vouchers, refill, alerts, starter slots, leaderboard, referrals
+src/sponsored.mjs      parse agentwork.referral-settled/1 events (fail closed)
+src/check-wallet.mjs   next-step helper and check_wallet payload
+src/cli.mjs            JSON CLI (check, alerts, starter-slots, leaderboard, ref, referrals, sponsored, mcp)
+src/mcp.mjs            stdio MCP server (official SDK): check_wallet, vouchers, refill, alerts, sponsored sessions, starter slots, leaderboard, referrals
 bin/flop-voucher-tracker-mcp.mjs  MCP stdio entry
 server/app.mjs         read-only proxy + cache + faucet history + static UI
 web/                   Vite + React page built only from Arc UI free components
@@ -341,6 +352,8 @@ AGENTS.md              agent-oriented commands, API, MCP config, safety and fail
 SKILL.md               short agent skill (copied at skills/flop-voucher-tracker/SKILL.md)
 llms.txt               short doc index for agents and hosted copies
 docs/hosting.md        free-host plan (Render) and Docker notes
+docs/referral-claim.md  optional claim record shape
+docs/sponsored-sessions.md  agentwork.referral-settled/1 event log (fail closed)
 render.yaml            Render Blueprint for a free web service
 ```
 

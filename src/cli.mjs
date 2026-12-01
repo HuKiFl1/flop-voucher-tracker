@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// flop-voucher-tracker check         <ss58,...>  — vouchers, faucet state and a spend nudge as JSON.
+// flop-voucher-tracker check         <ss58,...>  — vouchers, balance, faucet refill, next step and sponsored sessions as JSON.
 // flop-voucher-tracker alerts        <ss58,...>  — one alert pass (cron-friendly): prints refill status,
 //   sends any new events to ALERT_OUTPUTS (default: console). State is kept in DATA_DIR, so
 //   the first run only records a baseline and later runs report what changed.
@@ -8,10 +8,12 @@
 //   plus wallets already visible on the explorer). Addresses are optional.
 // flop-voucher-tracker ref           <ss58>      — emit a ?ref=<sponsor> first-session link (no network).
 // flop-voucher-tracker referrals     <ss58>      — settled and pending referrals for a sponsor.
+// flop-voucher-tracker sponsored     <ss58>      — counted sponsored sessions (agentwork.referral-settled/1; fail closed).
 // flop-voucher-tracker mcp [--serve]             — stdio MCP server (read-only, keyless).
 // Read-only and keyless: never opens a session or spends FLOP.
 import { createApp, defaultConfig } from "../server/app.mjs";
 import { parseOutputs } from "./alerts.mjs";
+import { presentCheckWallet } from "./check-wallet.mjs";
 
 const [cmd, ...rest] = process.argv.slice(2);
 const usage = () => {
@@ -23,6 +25,7 @@ const usage = () => {
     "  flop-voucher-tracker leaderboard [ss58][,<ss58>...]",
     "  flop-voucher-tracker ref <ss58> [--origin <url>]",
     "  flop-voucher-tracker referrals <ss58> [--newcomer <ss58>]",
+    "  flop-voucher-tracker sponsored <ss58>",
     "  flop-voucher-tracker mcp [--serve]",
     "",
     "  --others  treat the addresses as not yours (skip the self-pay check between them)",
@@ -41,7 +44,7 @@ if (cmd === "mcp") {
   // Stdio serve must keep this process alive; exiting here would close the server.
   if (out.mode !== "serve") process.exit(0);
 } else {
-  const KNOWN = new Set(["alerts", "check", "starter-slots", "slots", "leaderboard", "ref", "referrals"]);
+  const KNOWN = new Set(["alerts", "check", "starter-slots", "slots", "leaderboard", "ref", "referrals", "sponsored"]);
   const sub = KNOWN.has(cmd) ? (cmd === "slots" ? "starter-slots" : cmd) : "check";
   const args = sub === cmd || cmd === "slots" ? rest : [cmd, ...rest];
 
@@ -50,7 +53,7 @@ if (cmd === "mcp") {
     return i >= 0 ? args[i + 1] : null;
   }
   const addresses = args.filter((a) => !a.startsWith("--") && a !== flag("--model") && a !== flag("--origin") && a !== flag("--newcomer")).join(",");
-  if ((sub === "check" || sub === "alerts" || sub === "ref" || sub === "referrals") && !addresses) { usage(); process.exit(2); }
+  if ((sub === "check" || sub === "alerts" || sub === "ref" || sub === "referrals" || sub === "sponsored") && !addresses) { usage(); process.exit(2); }
 
   const base = defaultConfig();
   if (sub === "ref") {
@@ -118,13 +121,57 @@ if (cmd === "mcp") {
       })),
       accounts: body.accounts,
     }, null, 2));
+  } else if (sub === "sponsored") {
+    const app = createApp({ ...base, pollMs: 0 });
+    const body = await app.sponsored(addresses.split(",")[0]);
+    console.log(JSON.stringify({
+      readOnly: body.readOnly,
+      available: body.available,
+      reason: body.reason,
+      address: body.address ?? null,
+      asSponsorCount: body.asSponsorCount,
+      asNewcomerCount: body.asNewcomerCount,
+      asSponsor: body.asSponsor,
+      asNewcomer: body.asNewcomer,
+      invalid: body.invalid,
+    }, null, 2));
   } else {
     const own = !args.includes("--others");
     const app = createApp({ ...base, pollMs: 0 });
     const o = await app.overview(addresses, { own });
+    const accounts = [];
+    for (const a of o.vouchers.accounts) {
+      const [feed, sponsored] = await Promise.all([
+        app.alertsFeed(a.address, Number.NaN),
+        app.sponsored(a.address),
+      ]);
+      const payload = presentCheckWallet({
+        address: a.address,
+        overview: o,
+        refill: feed.wallets[0] ?? null,
+        sponsored,
+        generatedAt: o.generatedAt,
+      });
+      accounts.push({
+        address: a.address,
+        freeFlop: a.freeFlop,
+        agentVouchers: a.agentVouchers,
+        nudge: { kind: a.nudge.kind, message: a.nudge.message, maxFlop: a.nudge.maxFlop, miner: a.nudge.miner?.name },
+        refill: payload.refill,
+        nextStep: payload.nextStep,
+        sponsored: {
+          available: sponsored.available,
+          reason: sponsored.reason ?? null,
+          asSponsorCount: sponsored.asSponsorCount ?? 0,
+          asNewcomerCount: sponsored.asNewcomerCount ?? 0,
+          asSponsor: sponsored.asSponsor ?? [],
+          asNewcomer: sponsored.asNewcomer ?? [],
+        },
+      });
+    }
     console.log(JSON.stringify({
       faucet: { state: o.faucet.state, reasons: o.faucet.reasons, agent: o.faucet.agent, pendingGrants: o.faucet.pendingGrants },
-      accounts: o.vouchers.accounts.map((a) => ({ address: a.address, freeFlop: a.freeFlop, agentVouchers: a.agentVouchers, nudge: { kind: a.nudge.kind, message: a.nudge.message, maxFlop: a.nudge.maxFlop, miner: a.nudge.miner?.name } })),
+      accounts,
       invalid: o.addresses.invalid,
       openStuckReports: o.reports.reports?.filter((r) => r.state === "open").length ?? null,
     }, null, 2));

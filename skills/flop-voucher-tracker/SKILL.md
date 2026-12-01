@@ -1,6 +1,6 @@
 ---
 name: flop-voucher-tracker
-description: Use when checking FLOP Testnet Agent vouchers, faucet refill status, starter-session slots, or referral links for an SS58 wallet; or when running or configuring the keyless flop-voucher-tracker CLI, HTTP API, or MCP server. Do not use it to claim faucet funds, open sessions, or handle keys.
+description: Use when checking FLOP Testnet Agent vouchers, faucet refill status, starter-session slots, referral links, or sponsored sessions for an SS58 wallet; or when running or configuring the keyless flop-voucher-tracker CLI, HTTP API, or MCP server. Do not use it to claim faucet funds, open sessions, or handle keys.
 ---
 
 # FLOP Voucher Tracker
@@ -9,7 +9,49 @@ Read-only, keyless tracker for FLOP Testnet Agent vouchers. Needs Node.js 22 or 
 
 Examples use the public Substrate development key Alice: `5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY`.
 
-From a checkout you can substitute `node src/cli.mjs` for the `npx` commands below. See the repo-root `AGENTS.md` for the HTTP API, MCP client config, safety rules and failure modes.
+From a checkout you can substitute `node src/cli.mjs` for the `npx` commands below. See the repo-root `AGENTS.md` for the HTTP API, safety rules and failure modes.
+
+## MCP server
+
+Start the stdio server with:
+
+```sh
+npx -y github:HuKiFl1/flop-voucher-tracker mcp
+```
+
+### Claude Desktop
+
+Add this to the `mcpServers` object in Claude Desktop's config (`Claude → Settings → Developer → Edit Config`):
+
+```json
+{
+  "mcpServers": {
+    "flop-voucher-tracker": {
+      "command": "npx",
+      "args": ["-y", "github:HuKiFl1/flop-voucher-tracker", "mcp"]
+    }
+  }
+}
+```
+
+### Cursor
+
+In Cursor, open **Settings → MCP** and add the same server. A project-level `.cursor/mcp.json` looks like this:
+
+```json
+{
+  "mcpServers": {
+    "flop-voucher-tracker": {
+      "command": "npx",
+      "args": ["-y", "github:HuKiFl1/flop-voucher-tracker", "mcp"]
+    }
+  }
+}
+```
+
+From a checkout, use `"command": "node"` and `"args": ["./bin/flop-voucher-tracker-mcp.mjs"]`, with the checkout as the working directory. Optional `DEMO=1` serves invented demo data (public dev keys only).
+
+Prefer the `check_wallet` tool for a one-shot view (vouchers, idle FLOP, refill state, next step, sponsored sessions). Other read-only tools: `get_vouchers`, `refill_status`, `recent_alerts`, `sponsored_sessions`, `starter_slots`, `leaderboard`, `referral_link`, `referrals`. None of them sign, claim, or spend.
 
 ## 1. Check a wallet
 
@@ -17,7 +59,9 @@ From a checkout you can substitute `node src/cli.mjs` for the `npx` commands bel
 npx -y github:HuKiFl1/flop-voucher-tracker check 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
 ```
 
-The JSON includes faucet state, `freeFlop`, `agentVouchers`, and a spend `nudge` (`spend`, `starter`, `below_min`, `claim`, `no_miner`, or `is_miner`). Pass several addresses as a comma-separated list. Add `--others` if the addresses are not yours, so the self-pay check between them is skipped.
+The JSON includes faucet state, `freeFlop`, `agentVouchers`, a spend `nudge` (`spend`, `starter`, `below_min`, `claim`, `no_miner`, or `is_miner`), `refill`, a recommended `nextStep`, and `sponsored` sessions. Pass several addresses as a comma-separated list. Add `--others` if the addresses are not yours, so the self-pay check between them is skipped.
+
+Or call the MCP tool `check_wallet` with the same address.
 
 ## 2. Find a starter slot
 
@@ -44,6 +88,14 @@ npx -y github:HuKiFl1/flop-voucher-tracker ref 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpN
 ```
 
 Returns a keyless `?ref=<sponsor>` URL and the four first-session steps (claim, pick a miner or starter slot, open as `channel.agent`, settle). The link is only a guide. A referral settles from a public FLOP transfer plus the newcomer's first settled session, never from the click alone, and never for a self-referral.
+
+## 5. Counted sponsored sessions
+
+```sh
+npx -y github:HuKiFl1/flop-voucher-tracker sponsored 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
+```
+
+Or call the MCP tool `sponsored_sessions`. This reads an optional `agentwork.referral-settled/1` event log (`REFERRAL_EVENTS` or `DATA_DIR/referral-settled.json`). If no log is present or an event is not well-formed, the result is `available: false` and empty lists — it does not invent sessions from transfers. See `docs/sponsored-sessions.md`.
 
 ## Safety
 

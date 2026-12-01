@@ -7,7 +7,7 @@ This tool never handles keys, seeds or signing. It never claims faucet funds or 
 ## Docs
 
 - [AGENTS.md](https://github.com/HuKiFl1/flop-voucher-tracker/blob/main/AGENTS.md): when to use it, Node 22 prerequisites, CLI commands with sample JSON, HTTP API, MCP configs, safety rules, failure modes
-- [SKILL.md](https://github.com/HuKiFl1/flop-voucher-tracker/blob/main/SKILL.md): short recipe (check a wallet, find a starter slot, get refill status, make a referral link). Also at skills/flop-voucher-tracker/SKILL.md
+- [SKILL.md](https://github.com/HuKiFl1/flop-voucher-tracker/blob/main/SKILL.md): short recipe (check a wallet, find a starter slot, get refill status, make a referral link, read sponsored sessions) plus Claude/Cursor MCP config. Also at skills/flop-voucher-tracker/SKILL.md
 - [README.md](https://github.com/HuKiFl1/flop-voucher-tracker/blob/main/README.md): full human-oriented documentation
 - [docs/hosting.md](https://github.com/HuKiFl1/flop-voucher-tracker/blob/main/docs/hosting.md): free-host plan and deploy steps
 
@@ -25,4 +25,4 @@ npx -y github:HuKiFl1/flop-voucher-tracker check 5GrwvaEF5zXb26Fz9rcQpDWS57CtERH
 npm ci && npm run build && npm start
 ```
 
-MCP stdio server: `npx -y -p github:HuKiFl1/flop-voucher-tracker flop-voucher-tracker-mcp`
+MCP stdio server: `npx -y github:HuKiFl1/flop-voucher-tracker mcp`

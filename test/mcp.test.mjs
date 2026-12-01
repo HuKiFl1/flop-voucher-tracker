@@ -7,10 +7,11 @@ import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createApp, defaultConfig } from "../server/app.mjs";
-import { DEV, demoFetch, demoBalances, demoTxs } from "../src/demo-fixtures.mjs";
+import { DEV, demoFetch, demoBalances, demoTxs, demoReferralSettledEvents, DEMO_EIGHT_ID32 } from "../src/demo-fixtures.mjs";
 import {
   requireAddress, parseSince, detectOptionalModules, bindAppOptional, createTrackerMcpServer,
-  getVouchers, getRefillStatus, getRecentAlerts, helpText, shouldServeStdio,
+  getVouchers, getRefillStatus, getRecentAlerts, getCheckWallet, getSponsoredSessions,
+  helpText, shouldServeStdio,
   CORE_TOOL_NAMES, SERVER_NAME,
 } from "../src/mcp.mjs";
 
@@ -74,7 +75,8 @@ test("shouldServeStdio: help on TTY and --help, serve when piped or --serve", ()
 test("help text names the core tools and does not claim optional ones are loaded", () => {
   const t = helpText();
   for (const name of CORE_TOOL_NAMES) assert.match(t, new RegExp(name));
-  assert.match(t, /This process currently lists: get_vouchers, refill_status, recent_alerts/);
+  assert.match(t, new RegExp("This process currently lists: " + CORE_TOOL_NAMES.join(", ")));
+  assert.deepEqual(CORE_TOOL_NAMES, ["check_wallet", "get_vouchers", "refill_status", "recent_alerts", "sponsored_sessions"]);
   assert.match(t, /read-only, keyless/i);
   assert.doesNotMatch(t, /private key|keystore password/i);
 });
@@ -234,7 +236,7 @@ test("MCP server info and instructions stay keyless and read-only", async () => 
   await withClient({ app, config: cfg, optional: {} }, async ({ client }) => {
     // initialize already ran; inspect the negotiated server info via list
     const listed = await client.listTools();
-    assert.equal(listed.tools.length, 7);
+    assert.equal(listed.tools.length, 9);
     assert.ok(listed.tools.some((t) => t.name === "starter_slots"));
     assert.ok(listed.tools.some((t) => t.name === "leaderboard"));
     assert.ok(listed.tools.some((t) => t.name === "referral_link"));
@@ -299,4 +301,86 @@ test("real createApp registers starter_slots, leaderboard, referral_link and ref
     await client.close();
     await built.server.close();
   }
+});
+
+
+test("check_wallet: Alice's vouchers, refill, next step; sponsored fails closed without a log", async () => {
+  const { app } = setupApp();
+  const body = await getCheckWallet(app, DEV.alice);
+  assert.equal(body.readOnly, true);
+  assert.equal(body.account.agentVouchers, 38);
+  assert.equal(body.account.freeFlop, 9.81);
+  assert.ok(["cooldown", "open", "awaiting_settlement", "needs_spend", "no_grant"].includes(body.refill.state));
+  assert.ok(body.nextStep.action);
+  assert.equal(body.sponsored.available, false);
+  assert.equal(body.sponsored.reason, "no event log");
+  assert.deepEqual(body.sponsored.asSponsor, []);
+
+  await withClient({ app }, async ({ client }) => {
+    const listed = (await client.listTools()).tools.map((t) => t.name);
+    assert.ok(listed.includes("check_wallet") && listed.includes("sponsored_sessions"));
+    const bad = parseTool(await client.callTool({ name: "check_wallet", arguments: { address: "bogus" } }));
+    assert.equal(bad.isError, true);
+    const ok = parseTool(await client.callTool({ name: "check_wallet", arguments: { address: DEV.alice } }));
+    assert.equal(ok.isError, false);
+    assert.equal(ok.body.account.agentVouchers, 38);
+    assert.equal(ok.body.sponsored.available, false);
+  });
+});
+
+test("sponsored_sessions: fail closed with no log, and shows a counted event from a file", async () => {
+  const { app, cfg, dir } = setupApp();
+  const missing = await getSponsoredSessions(app, DEV.alice);
+  assert.equal(missing.available, false);
+  assert.equal(missing.reason, "no event log");
+  assert.deepEqual(missing.asSponsor, []);
+
+  mkdirSync(cfg.dataDir, { recursive: true });
+  writeFileSync(join(cfg.dataDir, "referral-settled.json"), JSON.stringify({
+    referral_events: demoReferralSettledEvents(DEMO_NOW),
+  }));
+  const hit = await getSponsoredSessions(app, DEV.alice);
+  assert.equal(hit.available, true);
+  assert.equal(hit.asSponsorCount, 1);
+  assert.equal(hit.asSponsor[0].newcomer, DEV.eight);
+  assert.equal(hit.asSponsor[0].v, "agentwork.referral-settled/1");
+  assert.equal(hit.asSponsor[0].newcomerAccountId32, DEMO_EIGHT_ID32);
+
+  const eight = await getSponsoredSessions(app, DEV.eight);
+  assert.equal(eight.asNewcomerCount, 1);
+  const bob = await getSponsoredSessions(app, DEV.bob);
+  assert.equal(bob.available, true);
+  assert.equal(bob.asSponsorCount, 0);
+  assert.equal(bob.asNewcomerCount, 0);
+
+  const brokenDir = mkdtempSync(join(tmpdir(), "fvt-mcp-bad-"));
+  mkdirSync(join(brokenDir, "web"), { recursive: true });
+  mkdirSync(join(brokenDir, "data"), { recursive: true });
+  writeFileSync(join(brokenDir, "web/index.html"), "<!doctype html><title>t</title>");
+  writeFileSync(join(brokenDir, "data/referral-settled.json"), "{ not json");
+  const { app: broken } = setupApp(); // default has empty data dir
+  // Dedicated app pointing at the broken log:
+  const { createApp, defaultConfig } = await import("../server/app.mjs");
+  const badApp = createApp({
+    ...defaultConfig({}),
+    port: 0, pollMs: 0, alertPollMs: 0,
+    dataDir: join(brokenDir, "data"), webDir: join(brokenDir, "web"),
+  }, { fetchImpl: demoFetch({ txs: demoTxs(DEMO_NOW) }), now: () => DEMO_NOW });
+  const fail = await getSponsoredSessions(badApp, DEV.alice);
+  assert.equal(fail.available, false);
+  assert.equal(fail.reason, "unreadable event log");
+  assert.deepEqual(fail.asSponsor, []);
+
+  // DEMO=1 with no file still serves the invented event, marked demo.
+  const demoApp = createApp({
+    ...defaultConfig({}),
+    port: 0, pollMs: 0, alertPollMs: 0, demo: true,
+    dataDir: join(mkdtempSync(join(tmpdir(), "fvt-mcp-demo-")), "data"),
+    webDir: join(dir, "web"),
+  }, { fetchImpl: demoFetch({ txs: demoTxs(DEMO_NOW) }), now: () => DEMO_NOW });
+  const demo = await getSponsoredSessions(demoApp, DEV.alice);
+  assert.equal(demo.available, true);
+  assert.equal(demo.source, "demo");
+  assert.equal(demo.asSponsorCount, 1);
+  void broken;
 });

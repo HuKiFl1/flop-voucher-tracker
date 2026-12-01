@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { decodeSs58, isSs58, parseAddressList } from "../src/ss58.mjs";
+import { decodeSs58, isSs58, parseAddressList, encodeSs58, parseAccount, accountId32ToSs58, ss58ToAccountId32 } from "../src/ss58.mjs";
 import {
   normalizeVouchers, faucetStatus, stuckClaimReports, normalizeMiners, mergeMiners, operatorConcentration,
   checkSpend, pickMiner, nudge, spendCommand, pushHistory, stateChanges, uptimePct,
@@ -18,6 +18,24 @@ test("ss58: accepts dev keys, rejects bad checksum, alphabet and length", () => 
   assert.equal(decodeSs58("0OIl" + DEV.alice.slice(4)).reason, "alphabet");
   assert.equal(decodeSs58("5Grw").reason, "length");
   assert.equal(decodeSs58(null).ok, false);
+});
+
+test("ss58: encode round-trips dev keys and parseAccount accepts AccountId32", () => {
+  for (const a of Object.values(DEV)) {
+    const d = decodeSs58(a);
+    const e = encodeSs58(d.publicKey, d.prefix);
+    assert.equal(e.ok, true);
+    assert.equal(e.address, a);
+    const id = ss58ToAccountId32(a);
+    assert.equal(id.ok, true);
+    assert.equal(id.accountId32, `0x${d.publicKey}`);
+    assert.equal(parseAccount(id.accountId32).ss58, a);
+    assert.equal(accountId32ToSs58(d.publicKey).address, a);
+  }
+  const aliceHex = "d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d";
+  assert.equal(parseAccount(`0x${aliceHex}`).ss58, DEV.alice);
+  assert.equal(parseAccount("bogus").ok, false);
+  assert.equal(encodeSs58("00").ok, false);
 });
 
 test("ss58: list parsing dedupes, splits on commas/space/newlines and caps", () => {

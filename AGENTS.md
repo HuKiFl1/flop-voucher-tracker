@@ -1,6 +1,6 @@
 # FLOP Voucher Tracker
 
-A read-only, keyless dashboard, CLI and MCP server for FLOP Testnet Agent vouchers. It looks up public faucet, explorer and miner data; it never holds a key, never signs, and never claims or spends. Give it SS58 wallet addresses and it returns vouchers, idle FLOP, refill status, starter-session slots, a public leaderboard and referral links.
+A read-only, keyless dashboard, CLI and MCP server for FLOP Testnet Agent vouchers. It looks up public faucet, explorer and miner data; it never holds a key, never signs, and never claims or spends. Give it SS58 wallet addresses and it returns vouchers, idle FLOP, refill status, a recommended next step, starter-session slots, a public leaderboard, referral links and counted sponsored sessions when an event log is present.
 
 Unofficial community tool, not affiliated with Flop Labs. Testnet FLOP has no monetary value.
 
@@ -10,7 +10,8 @@ Unofficial community tool, not affiliated with Flop Labs. Testnet FLOP has no mo
 - See whether the faucet is open and when a wallet's 10 FLOP refill unlocks.
 - List miners that still advertise a starter session before a first-grant spend.
 - Build a keyless `?ref=<sponsor>` first-session link, or inspect settled referrals.
-- Serve or call the HTTP API, or attach the stdio MCP server to an MCP client.
+- Serve or call the HTTP API, or attach the stdio MCP server to an MCP client (`npx -y github:HuKiFl1/flop-voucher-tracker mcp`). Prefer the `check_wallet` tool for a one-shot view.
+- Read counted sponsored sessions from an optional `agentwork.referral-settled/1` event log (fails closed if no log is present).
 
 Do not use this tool to claim faucet funds, open compute sessions, broadcast transactions, or handle seeds, private keys or keystore passwords.
 
@@ -61,6 +62,7 @@ flop-voucher-tracker starter-slots [ss58][,<ss58>...] [--model <slug>] [--others
 flop-voucher-tracker leaderboard [ss58][,<ss58>...]
 flop-voucher-tracker ref <ss58> [--origin <url>]
 flop-voucher-tracker referrals <ss58> [--newcomer <ss58>]
+flop-voucher-tracker sponsored <ss58>
 flop-voucher-tracker mcp [--serve]
 ```
 
@@ -68,7 +70,7 @@ flop-voucher-tracker mcp [--serve]
 
 #### `check`
 
-Vouchers, faucet state and a spend nudge per wallet.
+Vouchers, idle FLOP, faucet state, a spend nudge, refill status, a recommended `nextStep`, and any counted sponsored sessions per wallet.
 
 ```sh
 node src/cli.mjs check 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
@@ -108,6 +110,8 @@ node src/cli.mjs check 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
 ```
 
 Nudge `kind` is one of: `spend`, `starter`, `below_min`, `claim`, `no_miner`, `is_miner`.
+
+Each account also includes `refill` (same states as `alerts` / `refill_status`), `nextStep` (`action` plus a message; this tool never claims or opens a session), and `sponsored` (fail-closed: `available: false` and empty lists when no `agentwork.referral-settled/1` log is present).
 
 #### `alerts`
 
@@ -277,11 +281,35 @@ node src/cli.mjs referrals 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
 
 The newcomer in this invented example is the public Substrate development key **Bob**: `5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty`.
 
+#### `sponsored`
+
+Counted sponsored / referral sessions for one wallet, read from an optional `agentwork.referral-settled/1` event log (`REFERRAL_EVENTS` or `DATA_DIR/referral-settled.json`). Fail closed: if the log is missing, unreadable, or an event is not well-formed, `available` is `false` and the lists are empty. Never invented from transfers or claims alone.
+
+```sh
+node src/cli.mjs sponsored 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
+```
+
+```json
+{
+  "readOnly": true,
+  "available": false,
+  "reason": "no event log",
+  "address": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+  "asSponsorCount": 0,
+  "asNewcomerCount": 0,
+  "asSponsor": [],
+  "asNewcomer": []
+}
+```
+
+See [docs/sponsored-sessions.md](docs/sponsored-sessions.md).
+
 #### `mcp`
 
 Stdio MCP server. On a terminal it prints help and exits; MCP clients that pipe stdin get the server. Pass `--serve` to force stdio.
 
 ```sh
+npx -y github:HuKiFl1/flop-voucher-tracker mcp
 node src/cli.mjs mcp --help
 node bin/flop-voucher-tracker-mcp.mjs
 ```
@@ -301,6 +329,7 @@ The dashboard process (`npm start`) is a Node HTTP server: JSON under `/api/*`, 
 | `GET /api/leaderboard?address=a,b` | Public Agent-voucher leaderboard |
 | `GET /api/referral-link?sponsor=a&origin=` | Keyless `?ref=` URL and first-session steps |
 | `GET /api/referrals?sponsor=a&newcomer=b` | Settled and pending referrals |
+| `GET /api/sponsored?address=a` | Counted sponsored sessions from an optional `agentwork.referral-settled/1` log. Fail closed if no log is present |
 | `GET /api/dashboard?address=a&ref=&origin=` | Public dashboard snapshot |
 | `GET /api/health` | `{ "ok": true, "samples": <faucet history length> }` |
 
@@ -319,7 +348,7 @@ Add this to the `mcpServers` object in Claude Desktop's config (`Claude → Sett
   "mcpServers": {
     "flop-voucher-tracker": {
       "command": "npx",
-      "args": ["-y", "-p", "github:HuKiFl1/flop-voucher-tracker", "flop-voucher-tracker-mcp"]
+      "args": ["-y", "github:HuKiFl1/flop-voucher-tracker", "mcp"]
     }
   }
 }
@@ -336,7 +365,7 @@ In Cursor, open **Settings → MCP** and add the same server. A project-level `.
   "mcpServers": {
     "flop-voucher-tracker": {
       "command": "npx",
-      "args": ["-y", "-p", "github:HuKiFl1/flop-voucher-tracker", "flop-voucher-tracker-mcp"]
+      "args": ["-y", "github:HuKiFl1/flop-voucher-tracker", "mcp"]
     }
   }
 }
@@ -349,25 +378,27 @@ Any MCP client that can spawn a stdio process:
 ```json
 {
   "command": "npx",
-  "args": ["-y", "-p", "github:HuKiFl1/flop-voucher-tracker", "flop-voucher-tracker-mcp"]
+  "args": ["-y", "github:HuKiFl1/flop-voucher-tracker", "mcp"]
 }
 ```
 
-Or, from a checkout: `"command": "node"`, `"args": ["bin/flop-voucher-tracker-mcp.mjs"]`, working directory set to the checkout. Optional `DEMO=1` in the environment serves invented demo data (public dev keys only).
+Or, from a checkout: `"command": "node"`, `"args": ["bin/flop-voucher-tracker-mcp.mjs"]`, working directory set to the checkout. The older form `npx -y -p github:HuKiFl1/flop-voucher-tracker flop-voucher-tracker-mcp` still works. Optional `DEMO=1` in the environment serves invented demo data (public dev keys only).
 
 ### Tools
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
+| `check_wallet` | `address` (SS58, required) | One-shot view: vouchers, idle FLOP, faucet refill state, recommended `nextStep`, and sponsored sessions (fail closed if no log) |
 | `get_vouchers` | `address` (SS58, required) | Agent vouchers, idle FLOP and miner-fee vouchers for one wallet |
 | `refill_status` | `address` (required) | Faucet refill state: `cooldown`, `open`, `awaiting_settlement`, `needs_spend`, or `no_grant` |
 | `recent_alerts` | `address` (required), `since?` (unix ms or ISO-8601) | Alerts this tracker has already recorded for that wallet. Same source as `GET /api/alerts` |
+| `sponsored_sessions` | `address` (required) | Counted sponsored sessions from an optional `agentwork.referral-settled/1` log. Fail closed if no log is present |
 | `starter_slots` | `address?`, `model?` | Advertised starter sessions and an optional per-wallet choice. Never opens a session |
 | `leaderboard` | `address?`, `limit?` (1–100) | Public ranking by Agent vouchers, observed settled sessions and referrals settled |
 | `referral_link` | `address` (sponsor, required), `origin?` | A keyless `?ref=<sponsor>` URL and the four newcomer steps |
 | `referrals` | `address` (sponsor, required), `newcomer?` | Settled and pending referrals attributed from public transfers |
 
-This release registers all seven tools. Each tool returns a JSON text payload. Invalid addresses fail without hitting the network.
+This release registers all nine tools. Prefer `check_wallet` for a one-shot view. Each tool returns a JSON text payload. Invalid addresses fail without hitting the network.
 
 ## Safety rules
 

@@ -13,6 +13,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { createApp, defaultConfig } from "../server/app.mjs";
 import { parseAddressList } from "./ss58.mjs";
+import { presentCheckWallet } from "./check-wallet.mjs";
 
 const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 export const SERVER_NAME = "flop-voucher-tracker";
@@ -48,7 +49,7 @@ export function parseSince(since) {
   return { ok: false, error: "since must be unix milliseconds or an ISO-8601 time" };
 }
 
-export const CORE_TOOL_NAMES = ["get_vouchers", "refill_status", "recent_alerts"];
+export const CORE_TOOL_NAMES = ["check_wallet", "get_vouchers", "refill_status", "recent_alerts", "sponsored_sessions"];
 
 /**
  * Optional sibling modules, loaded only if present. Expected (any one export is enough):
@@ -204,7 +205,42 @@ export async function getRecentAlerts(app, address, sinceMs) {
   };
 }
 
+export async function getSponsoredSessions(app, address) {
+  if (typeof app?.sponsored !== "function") {
+    return {
+      address,
+      readOnly: true,
+      available: false,
+      reason: "no event log",
+      asSponsor: [],
+      asNewcomer: [],
+      events: [],
+    };
+  }
+  return app.sponsored(address);
+}
+
+export async function getCheckWallet(app, address) {
+  const [overview, refill, sponsored] = await Promise.all([
+    app.overview(address, { own: false }),
+    getRefillStatus(app, address),
+    getSponsoredSessions(app, address),
+  ]);
+  return presentCheckWallet({ address, overview, refill, sponsored, generatedAt: overview.generatedAt });
+}
+
 function registerCore(server, app) {
+  server.registerTool("check_wallet", {
+    title: "Check wallet",
+    description: "One-shot read-only view of a wallet: Agent vouchers, idle FLOP, faucet refill state, the recommended next step, and any counted sponsored sessions when an agentwork.referral-settled/1 log is present. Never signs, claims or spends.",
+    inputSchema: { address: z.string().describe("SS58 wallet address") },
+    annotations: READ_ONLY,
+  }, async ({ address }) => {
+    const a = requireAddress(address);
+    if (!a.ok) return fail(a.error, { address: a.address });
+    try { return ok(await getCheckWallet(app, a.address)); } catch (e) { return fail(String(e?.message ?? e)); }
+  });
+
   server.registerTool("get_vouchers", {
     title: "Get vouchers",
     description: "Look up FLOP Testnet Agent vouchers, idle FLOP and miner-fee vouchers for one SS58 address, as reported by the public voucher index. Read-only; never signs or spends.",
@@ -241,6 +277,17 @@ function registerCore(server, app) {
     const s = parseSince(since);
     if (!s.ok) return fail(s.error);
     try { return ok(await getRecentAlerts(app, a.address, s.sinceMs)); } catch (e) { return fail(String(e?.message ?? e)); }
+  });
+
+  server.registerTool("sponsored_sessions", {
+    title: "Sponsored sessions",
+    description: "Counted sponsored / referral sessions for one SS58 address, read from an optional agentwork.referral-settled/1 event log. Fail closed: if no log is present or an event is not well-formed, no sessions are returned. Read-only; never signs or spends.",
+    inputSchema: { address: z.string().describe("SS58 wallet address") },
+    annotations: READ_ONLY,
+  }, async ({ address }) => {
+    const a = requireAddress(address);
+    if (!a.ok) return fail(a.error, { address: a.address });
+    try { return ok(await getSponsoredSessions(app, a.address)); } catch (e) { return fail(String(e?.message ?? e)); }
   });
 }
 
@@ -324,7 +371,7 @@ export async function createTrackerMcpServer({ app, config, fetchImpl, now, opti
   }
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
-    { instructions: "Read-only FLOP Testnet voucher tracker. Tools never sign, claim or spend. Give one SS58 address per call." },
+    { instructions: "Read-only FLOP Testnet voucher tracker. Prefer check_wallet for a one-shot view. Tools never sign, claim or spend. Give one SS58 address per call." },
   );
   registerCore(server, resolved);
   const optionalNames = registerOptional(server, resolved, cfg, modules);
@@ -354,13 +401,15 @@ export function helpText({ tools = CORE_TOOL_NAMES, version = SERVER_VERSION } =
     `${SERVER_NAME} ${version} — stdio MCP server (read-only, keyless).`,
     "",
     "Tools:",
-    "  get_vouchers     address            Agent vouchers and idle FLOP for one wallet",
-    "  refill_status    address            Faucet refill state (cooldown / open / needs spend)",
-    "  recent_alerts    address, since?    Alerts this tracker has recorded for the wallet",
-    "  starter_slots    address?, model?   Advertised starter sessions (when the starter-slots module is present)",
-    "  leaderboard      address?, limit?   Public voucher board (when the leaderboard module is present)",
-    "  referral_link    address, origin?   Keyless ?ref=<sponsor> first-session link (when the referrals module is present)",
-    "  referrals        address, newcomer? Settled and pending referrals for a sponsor (when the referrals module is present)",
+    "  check_wallet          address            Vouchers, balance, refill state, next step, sponsored sessions",
+    "  get_vouchers          address            Agent vouchers and idle FLOP for one wallet",
+    "  refill_status         address            Faucet refill state (cooldown / open / needs spend)",
+    "  recent_alerts         address, since?    Alerts this tracker has recorded for the wallet",
+    "  sponsored_sessions    address            Counted sponsored sessions from agentwork.referral-settled/1 (fail closed)",
+    "  starter_slots         address?, model?   Advertised starter sessions (when the starter-slots module is present)",
+    "  leaderboard           address?, limit?   Public voucher board (when the leaderboard module is present)",
+    "  referral_link         address, origin?   Keyless ?ref=<sponsor> first-session link (when the referrals module is present)",
+    "  referrals             address, newcomer? Settled and pending referrals for a sponsor (when the referrals module is present)",
     "",
     `This process currently lists: ${tools.join(", ")}.`,
     "",
@@ -368,6 +417,7 @@ export function helpText({ tools = CORE_TOOL_NAMES, version = SERVER_VERSION } =
     "From a terminal this prints help and exits, unless you pass --serve.",
     "",
     "Examples:",
+    "  npx -y github:HuKiFl1/flop-voucher-tracker mcp",
     "  npx -y -p github:HuKiFl1/flop-voucher-tracker flop-voucher-tracker-mcp",
     "  node bin/flop-voucher-tracker-mcp.mjs",
     "  DEMO=1 node bin/flop-voucher-tracker-mcp.mjs --serve",

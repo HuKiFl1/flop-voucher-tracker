@@ -28,7 +28,8 @@ import {
 import {
   presentDashboard, pushSample, loadHistory, demoDashboardHistory,
 } from "../src/dashboard.mjs";
-import { DEMO_DASHBOARD_SEEDS, demoAlertEvents } from "../src/demo-fixtures.mjs";
+import { DEMO_DASHBOARD_SEEDS, demoAlertEvents, demoReferralSettledEvents } from "../src/demo-fixtures.mjs";
+import { parseReferralSettledEvents, sponsoredSessionsForWallet, SPONSORED_LIMITS } from "../src/sponsored.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const ROOT_DOCS = {
@@ -69,6 +70,8 @@ export function defaultConfig(env = process.env) {
     trackerOrigin: (env.TRACKER_ORIGIN ?? env.FLOP_TRACKER_ORIGIN ?? DEFAULT_ORIGIN).replace(/\/$/, ""),
     referralWindowMs: Number(env.REFERRAL_WINDOW_MS ?? REFERRAL_WINDOW_MS),
     referralClaimsPath: env.REFERRAL_CLAIMS ?? env.REFERRAL_CLAIMS_PATH ?? "",
+    // Sponsored sessions: optional agentwork.referral-settled/1 event log. Fail closed when missing.
+    referralEventsPath: env.REFERRAL_EVENTS ?? env.REFERRAL_EVENTS_PATH ?? "",
   };
 }
 
@@ -632,7 +635,86 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     return body;
   }
 
-  function recentAlertEvents() {
+  /* ----------------------- sponsored sessions ----------------------- */
+  function loadReferralEvents() {
+    const paths = [];
+    if (config.referralEventsPath) paths.push(config.referralEventsPath);
+    paths.push(join(config.dataDir, "referral-settled.json"));
+    const seen = new Set();
+    for (const f of paths) {
+      if (seen.has(f)) continue;
+      seen.add(f);
+      if (!existsSync(f)) continue;
+      try {
+        const parsed = parseReferralSettledEvents(JSON.parse(readFileSync(f, "utf8")));
+        if (!parsed.events.length) {
+          return {
+            available: false,
+            reason: "no valid agentwork.referral-settled/1 events",
+            source: f,
+            events: [],
+            invalid: parsed.invalid,
+          };
+        }
+        return { available: true, reason: null, source: f, events: parsed.events, invalid: parsed.invalid };
+      } catch (e) {
+        return {
+          available: false,
+          reason: "unreadable event log",
+          source: f,
+          events: [],
+          invalid: [{ error: String(e?.message ?? e), path: f }],
+        };
+      }
+    }
+    if (config.demo) {
+      const parsed = parseReferralSettledEvents(demoReferralSettledEvents(now()));
+      return { available: true, reason: null, source: "demo", events: parsed.events, invalid: parsed.invalid };
+    }
+    return { available: false, reason: "no event log", source: null, events: [], invalid: [] };
+  }
+
+  async function sponsored(addressParam = "") {
+    const asked = parseAddressList(addressParam, { max: 1 });
+    const log = loadReferralEvents();
+    const body = {
+      generatedAt: new Date(now()).toISOString(),
+      demo: config.demo === true,
+      readOnly: true,
+      available: log.available,
+      reason: log.reason,
+      source: log.source === "demo" ? "demo" : (log.source ? "file" : null),
+      limits: SPONSORED_LIMITS,
+      addresses: { valid: asked.valid, invalid: asked.invalid },
+      asSponsor: [],
+      asNewcomer: [],
+      events: [],
+      asSponsorCount: 0,
+      asNewcomerCount: 0,
+      invalid: log.invalid ?? [],
+    };
+    if (asked.invalid.length && !asked.valid.length) {
+      body.address = null;
+      body.error = `not a valid SS58 address (${asked.invalid[0].reason})`;
+      return body;
+    }
+    if (!asked.valid.length) {
+      body.loaded = log.available ? log.events.length : 0;
+      return body;
+    }
+    const address = asked.valid[0];
+    body.address = address;
+    if (!log.available) return body;
+    const view = sponsoredSessionsForWallet(log.events, address);
+    body.asSponsor = view.asSponsor;
+    body.asNewcomer = view.asNewcomer;
+    body.events = view.events;
+    body.asSponsorCount = view.asSponsorCount;
+    body.asNewcomerCount = view.asNewcomerCount;
+    return body;
+  }
+
+    function recentAlertEvents() {
     return alertState.events
       .slice(-15)
       .reverse()
@@ -729,6 +811,9 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
           origin: url.searchParams.get("origin") || undefined,
         }));
       }
+      if (url.pathname === "/api/sponsored") {
+        return send(res, 200, await sponsored(url.searchParams.get("address") ?? url.searchParams.get("sponsor") ?? ""));
+      }
       if (url.pathname === "/api/dashboard") {
         return send(res, 200, await dashboard(url.searchParams.get("address") ?? "", {
           ref: url.searchParams.get("ref") ?? "",
@@ -767,6 +852,7 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     starterSlots,
     referralLink,
     referrals,
+    sponsored,
     probe,
     checkAlerts,
     alertsFeed,
