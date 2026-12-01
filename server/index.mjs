@@ -3,9 +3,12 @@ import { mkdirSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { createApp, defaultConfig } from "./app.mjs";
 import { parseOutputs } from "../src/alerts.mjs";
+import { attachHostedRoutes } from "./mcp-http.mjs";
 
 const demo = process.env.DEMO === "1";
 const cfg = defaultConfig();
+// Render sets RENDER_EXTERNAL_URL to the service's public origin; use it for ?ref= links unless TRACKER_ORIGIN is set.
+if (!process.env.TRACKER_ORIGIN && !process.env.FLOP_TRACKER_ORIGIN && /^https:\/\//.test(process.env.RENDER_EXTERNAL_URL ?? "")) cfg.trackerOrigin = process.env.RENDER_EXTERNAL_URL.replace(/\/$/, "");
 let fetchImpl = globalThis.fetch;
 let demoState = null;
 let fx = null;
@@ -53,6 +56,11 @@ if (demo) {
     demoState.txs[fx.DEV.bob].unshift({ hash: "0xdemo", section: "computeChannel", method: "timeout", sender: fx.DEV.bob, params: [], success: true, timestamp: Date.now() - 60e3 });
     await app.checkAlerts(cfg.alertAddresses);
   }
+}
+// Hosted copy: REMOTE_MCP=1 adds POST /mcp (stateless streamable HTTP, read-only tools).
+// RATE_LIMIT_PER_MIN (default 30 per client) fronts /mcp and /api/prove either way.
+if (process.env.REMOTE_MCP === "1" || process.env.RATE_LIMIT_PER_MIN) {
+  attachHostedRoutes(app, { config: cfg, remoteMcp: process.env.REMOTE_MCP === "1", rateLimit: Number(process.env.RATE_LIMIT_PER_MIN ?? 30), trustProxy: process.env.TRUST_PROXY !== "0" });
 }
 const addr = await app.start();
 console.log(`flop-voucher-tracker${demo ? " (demo data)" : ""} on http://${addr.address}:${addr.port} — read-only; faucet probe every ${cfg.pollMs / 1000}s${cfg.alertAddresses && !demo ? `; alerts every ${cfg.alertPollMs / 1000}s` : ""}`);

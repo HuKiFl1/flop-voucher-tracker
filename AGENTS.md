@@ -546,4 +546,12 @@ A fresh MCP process has an empty cache, so its first call reads every source liv
 
 ## Hosted copy
 
-A free Render web service is the intended host for a public dashboard (see `render.yaml` and `docs/hosting.md`). A `Dockerfile` is included for the same Node process on Fly, Railway or any container host. Do not treat Vercel or Cloudflare Pages as a drop-in: this is a long-running Node server with a writable `DATA_DIR`, not a static site. After deploy, set `TRACKER_ORIGIN` to the public https URL so referral links point at the hosted copy.
+A free public instance is intended at `https://flop-voucher-tracker.onrender.com` (Render free web service from `render.yaml`; see `docs/hosting.md`). It serves the dashboard, the HTTP API above, `/llms.txt`, `/AGENTS.md` and `/SKILL.md`, and a remote MCP endpoint, so an agent needs no install.
+
+- Check it is up: `GET https://flop-voucher-tracker.onrender.com/api/health` returns `{"ok":true,...}`. The free plan sleeps after 15 minutes idle; the first request can take about a minute, so retry once before concluding it is down. If it stays down, run locally with `npx -y github:HuKiFl1/flop-voucher-tracker mcp`.
+- Remote MCP: `POST https://flop-voucher-tracker.onrender.com/mcp` (streamable HTTP, stateless, JSON responses, no sessions). Claude Code: `claude mcp add --transport http flop-voucher-tracker https://flop-voucher-tracker.onrender.com/mcp`. Cursor: `{ "mcpServers": { "flop-voucher-tracker": { "url": "https://flop-voucher-tracker.onrender.com/mcp" } } }`. Same read-only tools as stdio, including `prove_balance` and `verify_citation`. `GET /mcp` is 405 by design.
+- Limits: `/mcp` and `/api/prove` are rate limited per client (30/min). On `429`, wait `Retry-After` seconds. The chain head is cached for 10 s and `provenance` says whether it was `live-rpc` or `cache`. If the RPC is rate limiting, `provenance.status` is `stale` or `unknown`: report that, do not cite a block.
+- History (faucet uptime, dashboard series, alert baselines) resets whenever the free instance restarts. Live reads are unaffected.
+- Verify a hosted citation yourself: pipe it to `verify` locally (`npx -y github:HuKiFl1/flop-voucher-tracker verify -`). Do not trust the host's own word that a citation is valid.
+- To run your own copy: `https://render.com/deploy?repo=https://github.com/HuKiFl1/flop-voucher-tracker`. A `Dockerfile` is included for Fly, Railway or any container host. Vercel, Netlify and Cloudflare Pages are not drop-ins: this is a long-running Node server, not a static site or short-lived function. Locally, `REMOTE_MCP` is off and the server is GET-only.
+- Set `TRACKER_ORIGIN` only for a custom domain; on Render, referral links use `RENDER_EXTERNAL_URL`.

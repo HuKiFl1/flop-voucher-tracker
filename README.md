@@ -43,7 +43,17 @@ To skip devDependencies (Vite, Playwright, and the rest of the UI toolchain):
 NPM_CONFIG_OMIT=dev npx -y github:HuKiFl1/flop-voucher-tracker check 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY
 ```
 
-A hosted dashboard can serve the same docs at `/llms.txt`, `/AGENTS.md` and `/SKILL.md`. See [docs/hosting.md](docs/hosting.md) to publish a free copy.
+### Hosted copy (no install)
+
+A free public instance runs on Render at **https://flop-voucher-tracker.onrender.com** (dashboard, `/api/*`, `/llms.txt`, `/AGENTS.md`, `/SKILL.md`). It is read-only and keyless, sleeps after 15 minutes idle (the first request can take about a minute), and resets its history on restart.
+
+Remote MCP, no setup: `claude mcp add --transport http flop-voucher-tracker https://flop-voucher-tracker.onrender.com/mcp`, or `{ "mcpServers": { "flop-voucher-tracker": { "url": "https://flop-voucher-tracker.onrender.com/mcp" } } }` in Cursor. If the instance is not answering, use `npx` above.
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/HuKiFl1/flop-voucher-tracker)
+
+## Deploy your own
+
+The button above deploys `render.yaml` as a free Render web service in a few clicks. It sets a 10 s finalized-head cache, a 30 requests/min per-client limit on `/mcp` and `/api/prove` (the public RPC answers 429 under load), and `REMOTE_MCP=1`. Details, limits and other hosts: [docs/hosting.md](docs/hosting.md).
 
 
 ## Why another FLOP tool
@@ -295,6 +305,8 @@ A fresh MCP process has an empty cache, so its first call reads every source liv
 | Variable | Default |
 | --- | --- |
 | `HOST`, `PORT` | `127.0.0.1`, `8787` |
+| `REMOTE_MCP` | unset. `1` adds stateless `POST /mcp` (streamable HTTP, read-only tools) |
+| `RATE_LIMIT_PER_MIN`, `TRUST_PROXY` | unset (no limiter). A number limits `/api/prove` and `/mcp` per client per minute; `TRUST_PROXY=0` ignores `X-Forwarded-For` |
 | `FLOP_FAUCET_URL` | `https://faucet.flop.network` |
 | `FLOP_VOUCHER_API` | `https://flopmesh.com/api/vouchers` (community voucher index, up to 50 addresses per call) |
 | `FLOP_MINER_SOURCES` | `https://flopmesh.com/api/miners,https://live.138-201-203-184.sslip.io/api/miners#starter=0.9&terms=https://raw.githubusercontent.com/Tayadesu/flop-testnet-miners/main/miners.json` (comma separated; `#starter=0.9` marks a starter size; optional `terms=` and `pick=` point at the operator's policy file and pick endpoint) |
@@ -454,7 +466,7 @@ scripts/arc-add.mjs    vendors Arc free items from the public uiarc.dev registry
 AGENTS.md              agent-oriented commands, API, MCP config, safety and failure modes
 SKILL.md               short agent skill (copied at skills/flop-voucher-tracker/SKILL.md)
 llms.txt               short doc index for agents and hosted copies
-docs/hosting.md        free-host plan (Render) and Docker notes
+docs/hosting.md        public instance, remote MCP, free-host plan (Render) and Docker notes
 docs/referral-claim.md  optional claim record shape
 docs/sponsored-sessions.md  agentwork.referral-settled/1 event log (fail closed)
 render.yaml            Render Blueprint for a free web service

@@ -2,57 +2,95 @@
 
 The tracker is a long-running Node.js 22 HTTP server. It serves the built Arc UI from `web/dist`, proxies and caches public FLOP APIs, and writes faucet, dashboard and alert history under `DATA_DIR` (default `./data`). It is read-only and keyless.
 
+## Public instance
+
+Intended public URL (the Render default for this Blueprint's service name): **https://flop-voucher-tracker.onrender.com**
+
+- Dashboard: `/`. Agent docs: `/llms.txt`, `/AGENTS.md`, `/SKILL.md`.
+- HTTP API (GET, keyless, read-only): `/api/head`, `/api/prove?address=`, `/api/overview?address=`, `/api/faucet`, `/api/leaderboard`, and the rest listed in [AGENTS.md](../AGENTS.md).
+- Remote MCP (no install): `POST https://flop-voucher-tracker.onrender.com/mcp`, streamable HTTP, stateless, same read-only tools as the stdio server (including `prove_balance` and `verify_citation`).
+- Health: `/api/health`.
+
+If it does not answer, the instance is not deployed or is waking up (see limits below). Everything also runs locally: `npx -y github:HuKiFl1/flop-voucher-tracker mcp`.
+
+### Use the remote MCP
+
+Claude Code:
+
+```sh
+claude mcp add --transport http flop-voucher-tracker https://flop-voucher-tracker.onrender.com/mcp
+```
+
+Cursor (`.cursor/mcp.json`) and other clients that take a URL:
+
+```json
+{ "mcpServers": { "flop-voucher-tracker": { "url": "https://flop-voucher-tracker.onrender.com/mcp" } } }
+```
+
+Claude Desktop (stdio-only clients) can bridge it with `npx -y mcp-remote https://flop-voucher-tracker.onrender.com/mcp`.
+
+Raw check:
+
+```sh
+curl -s -X POST https://flop-voucher-tracker.onrender.com/mcp \
+  -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+The endpoint is stateless (no sessions, no event stream): `GET /mcp` answers 405. It is enabled by `REMOTE_MCP=1` and is off by default, so a local `npm start` stays GET-only. Every tool is read-only and keyless; none signs, claims or spends.
+
 ## Recommended host: Render (free web service)
 
-[Render](https://render.com/docs/free) can run this process as a free Node web service, with a public `*.onrender.com` URL and TLS, and no credit card required to start. `render.yaml` in the repo root is a Blueprint for that service.
+[Render](https://render.com/docs/free) runs this process as a free Node web service with a public `*.onrender.com` URL and TLS, and no credit card is required to start. `render.yaml` in the repo root is a Blueprint for it.
+
+**One click:** <https://render.com/deploy?repo=https://github.com/HuKiFl1/flop-voucher-tracker>. Sign in to Render (GitHub login works), accept the Blueprint, and click **Apply**. The first build takes a few minutes.
 
 Why Render, and not the other free options:
 
 | Host | Fit |
 | --- | --- |
-| **Render free web service** | Native Node, no rewrite, `render.yaml` Blueprint, health checks, TLS. Best drop-in. |
-| Fly.io or Railway | Also fine. Use the included `Dockerfile`. Accounts often need a credit card even for the free allowance. |
-| Vercel | Not a drop-in. This is not a serverless or static-only app; a rewrite would lose in-process caches, the faucet probe and `DATA_DIR` history. |
-| Cloudflare Workers / Pages | Same problem: Pages is static, and Workers have no durable local filesystem for `DATA_DIR` without a rewrite (KV/D1). |
-| Deno Deploy | Would need a port off Node. |
+| **Render free web service** | Native Node, no rewrite, `render.yaml` Blueprint, health check, TLS, sets `RENDER_EXTERNAL_URL`. Best drop-in. |
+| Fly.io or Railway | Also fine with the included `Dockerfile`. Accounts usually need a card even for the free allowance. |
+| Vercel / Netlify | Not a drop-in. Functions are short-lived and static hosting has no server, so the in-process caches, the faucet probe and `DATA_DIR` history would need a rewrite. |
+| Cloudflare Pages / Workers | Pages is static. Workers have no durable local filesystem without a port to KV or D1. |
+| Deno Deploy | Needs a port off Node. |
 
-Free-tier limits to expect on Render:
+### How the hosted copy protects the RPC
 
-- The service spins down after 15 minutes idle and takes about a minute to wake.
-- The filesystem is ephemeral (no persistent disk on the free plan). Faucet history, dashboard series and alert baselines reset on spin-down, restart or redeploy. The live APIs still work; charts just start over.
-- 750 instance hours per workspace per month (enough for one service that is not always awake).
+`https://testnet.flop.network` answers `429 Too many connections` under load, and a public URL must not make that worse:
+
+- One finalized-head read per `HEAD_CACHE_MS` (Blueprint: 10 s), shared by every request in the process, with a `RPC_TIMEOUT_MS` (5 s) timeout and no retry. A failed read is held for the same interval and answers `status: "stale"` or `"unknown"`, never an invented block.
+- `/api/prove` and `/mcp` make several RPC calls per request, so they are limited per client to `RATE_LIMIT_PER_MIN` (Blueprint: 30) and answer `429` with `Retry-After` beyond that. The client is the right-most `X-Forwarded-For` entry (the address Render's proxy saw); set `TRUST_PROXY=0` if you run without a proxy.
+- Indexer data (vouchers, faucet, explorer, miners, leaderboard) is cached in memory for 15-60 s and polled at most every `POLL_MS` (60 s).
+
+### Free-tier limits to expect
+
+- The service spins down after 15 minutes idle and takes about a minute to wake. The first request after idle may time out; retry. An uptime pinger on `/api/health` every 10 minutes keeps it awake (about 744 of the 750 free instance hours in a 31-day month).
+- The filesystem is ephemeral. Faucet history, dashboard series and alert baselines reset on spin-down, restart or redeploy. Live APIs still work; charts start over.
 - Render may restart free services at any time.
 
-### What you need to do to deploy
+### Deploy by hand instead of the Blueprint
 
-Nothing in this repo deploys itself. A human (or an already-authorized account) has to:
+In the Render dashboard choose **New, Web Service**, connect the repo, and set:
 
-1. Sign in at [render.com](https://render.com) (GitHub login is the usual path). No credit card is required for the free web service.
-2. Push this repository to GitHub if it is not already there (this project lives at `https://github.com/HuKiFl1/flop-voucher-tracker`).
-3. In the Render dashboard, choose **New → Blueprint** and connect that GitHub repo, or **New → Web Service** and set:
-   - Runtime: Node
-   - Build command: `npm ci && npm run build`
-   - Start command: `node server/index.mjs`
-   - Instance plan: **Free**
-   - Health check path: `/api/health`
-4. Confirm environment variables (the Blueprint already sets these):
-   - `NODE_VERSION=22`
-   - `HOST=0.0.0.0` (also implied by `NODE_ENV=production`)
-   - `NODE_ENV=production`
-   - Render itself sets `PORT`
-5. After the first deploy, copy the public URL (for example `https://flop-voucher-tracker.onrender.com`) and set `TRACKER_ORIGIN` to that origin, then redeploy, so `?ref=` links point at the hosted copy rather than `http://127.0.0.1:8787`.
-6. Optional: point a custom domain at the service. Render provisions TLS.
+- Runtime: Node. Instance type: **Free**. Health check path: `/api/health`.
+- Build command: `npm ci --include=dev && npm run build` (`NODE_ENV=production` would otherwise skip the Vite toolchain).
+- Start command: `node server/index.mjs`.
+- Environment: copy the values from `render.yaml` (`NODE_VERSION=22`, `NODE_ENV=production`, `HOST=0.0.0.0`, `REMOTE_MCP=1`, `RATE_LIMIT_PER_MIN=30`, `HEAD_CACHE_MS=10000`, `RPC_TIMEOUT_MS=5000`, `POLL_MS=60000`). Render sets `PORT`.
 
-Do not put keys, seeds or wallet private material in Render env vars. This process does not need them.
+Referral links (`?ref=`) use `TRACKER_ORIGIN` if set, else Render's `RENDER_EXTERNAL_URL`, else `http://127.0.0.1:8787`. Set `TRACKER_ORIGIN` only for a custom domain.
+
+Do not put keys, seeds or wallet material in environment variables. This process needs none.
 
 ## Docker (Fly, Railway, or any container host)
 
 ```sh
 docker build -t flop-voucher-tracker .
 docker run --rm -p 8787:8787 -e TRACKER_ORIGIN=https://your.example flop-voucher-tracker
+# Behind no proxy, add: -e TRUST_PROXY=0
 ```
 
-The image binds `0.0.0.0:8787` by default. Override `PORT`, `HOST`, `DATA_DIR` and `TRACKER_ORIGIN` as needed. Mount a volume at `DATA_DIR` if you want history to survive restarts (paid persistent disks on most hosts).
+The image binds `0.0.0.0:8787` by default and enables `REMOTE_MCP=1`, a 30/min per-client limit on `/mcp` and `/api/prove`, and a 10 s head cache. Override `PORT`, `HOST`, `DATA_DIR` and `TRACKER_ORIGIN` as needed. Mount a volume at `DATA_DIR` if you want history to survive restarts (paid persistent disks on most hosts).
 
 ## Local production-mode check
 

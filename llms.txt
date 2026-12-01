@@ -11,7 +11,12 @@ This tool never handles keys, seeds or signing. It never claims faucet funds or 
 - [README.md](https://github.com/HuKiFl1/flop-voucher-tracker/blob/main/README.md): full human-oriented documentation
 - [docs/hosting.md](https://github.com/HuKiFl1/flop-voucher-tracker/blob/main/docs/hosting.md): free-host plan and deploy steps
 
-A hosted copy of this tracker also serves `/llms.txt`, `/AGENTS.md` and `/SKILL.md`.
+## Hosted copy
+
+- Public instance (free Render service; sleeps when idle, retry once): https://flop-voucher-tracker.onrender.com
+- Dashboard `/`, health `/api/health`, chain head `/api/head`, storage proof `/api/prove?address=<ss58>`, docs `/llms.txt` `/AGENTS.md` `/SKILL.md`
+- Remote MCP, no install: POST https://flop-voucher-tracker.onrender.com/mcp (streamable HTTP, stateless, read-only). Claude Code: `claude mcp add --transport http flop-voucher-tracker https://flop-voucher-tracker.onrender.com/mcp`
+- Deploy your own: https://render.com/deploy?repo=https://github.com/HuKiFl1/flop-voucher-tracker
 
 ## Quick start
 

@@ -53,6 +53,10 @@ From a checkout, use `"command": "node"` and `"args": ["./bin/flop-voucher-track
 
 Prefer the `check_wallet` tool for a one-shot view (vouchers, idle FLOP, refill state, next step, sponsored sessions). Other read-only tools: `get_vouchers`, `refill_status`, `recent_alerts`, `sponsored_sessions`, `starter_slots`, `leaderboard`, `referral_link`, `referrals`. None of them sign, claim, or spend.
 
+### Hosted remote MCP (no install)
+
+If the free public instance is up, skip `npx` and point a URL-based client at it: `claude mcp add --transport http flop-voucher-tracker https://flop-voucher-tracker.onrender.com/mcp`, or in Cursor `{ "mcpServers": { "flop-voucher-tracker": { "url": "https://flop-voucher-tracker.onrender.com/mcp" } } }`. Same read-only tools. `GET https://flop-voucher-tracker.onrender.com/api/health` checks it; it sleeps when idle, so retry once after about a minute. On HTTP 429 wait `Retry-After`. History resets on restart. If it is down, use the `npx` config above.
+
 ## 1. Check a wallet
 
 ```sh

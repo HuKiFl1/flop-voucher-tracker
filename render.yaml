@@ -1,12 +1,16 @@
-# Blueprint for a free Render web service.
-# This file does not deploy anything by itself. See docs/hosting.md.
+# Render Blueprint: free web service for the public, keyless, read-only tracker.
+# One-click: https://render.com/deploy?repo=https://github.com/HuKiFl1/flop-voucher-tracker
+# Holds no secrets: every value below is a public default. See docs/hosting.md.
 # https://render.com/docs/blueprint-spec
 services:
   - type: web
     name: flop-voucher-tracker
     runtime: node
     plan: free
-    buildCommand: npm ci && npm run build
+    region: oregon
+    autoDeploy: true
+    # NODE_ENV=production would make `npm ci` skip devDependencies (vite), so ask for them.
+    buildCommand: npm ci --include=dev && npm run build
     startCommand: node server/index.mjs
     healthCheckPath: /api/health
     envVars:
@@ -16,5 +20,19 @@ services:
         value: production
       - key: HOST
         value: 0.0.0.0
-      # After the first deploy, set TRACKER_ORIGIN in the Render dashboard
-      # to the public https://…onrender.com origin so referral links work.
+      # Referral links use RENDER_EXTERNAL_URL (set by Render) unless TRACKER_ORIGIN is set,
+      # for example to a custom domain.
+      # POST /mcp: stateless remote MCP (streamable HTTP), same read-only tools as stdio.
+      - key: REMOTE_MCP
+        value: "1"
+      # Per-client requests per minute on /mcp and /api/prove, which make several RPC calls each.
+      - key: RATE_LIMIT_PER_MIN
+        value: "30"
+      # testnet.flop.network answers 429 under load: one finalized-head read per 10 s, 5 s timeout, no retry storm.
+      - key: HEAD_CACHE_MS
+        value: "10000"
+      - key: RPC_TIMEOUT_MS
+        value: "5000"
+      # Faucet probe cadence (ms). The free plan has no persistent disk, so history resets on restart.
+      - key: POLL_MS
+        value: "60000"
