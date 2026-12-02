@@ -14,11 +14,13 @@
 //   at the finalized block (a voucher citation); optional pending receipts by Ledger::Credits id.
 // flop-voucher-tracker prove-claim-basis <ss58> [--samples K] [--spacing M] [--remark block:index ...] [--rpc2 <https url>]
 //   — claim basis: K finalized voucher samples (window minimum), optional proven FLOPCLAIM remarks (bind / pledge).
+// flop-voucher-tracker prove-window <ss58> [--from N|0x..] [--to N|0x..] [--span N] [--every-block] [--link|--no-link] [--extrinsic block:index ...] [--rpc2 <https url>]
+//   — window proof: proven absence across blocks (from, to] (Merkle range proofs at two or every state root, linked headers, nonce accounting).
 // flop-voucher-tracker claim-remark --action bind|pledge --evm 0x.. --evm-chain-id N --nonce N [--contract 0x..] [--note 0x..]
 //   — build a FLOPCLAIM remark payload to submit yourself from your own wallet (no network, never signs).
 // flop-voucher-tracker verify      <file|->     — check a citation: header hash + trie proof, then finality over RPC.
 //   --offline skips the RPC; --rpc <https url> checks finality against another node.
-//   Claim-basis citations also take --rpc2 <https url> (extra node) and --require-sources N (distinct nodes that must confirm).
+//   Claim-basis and window citations also take --rpc2 <https url> (extra node) and --require-sources N (distinct nodes that must confirm).
 //   Exit codes: 0 valid, 1 invalid, 3 proof valid but finality unchecked / not yet finalized on that node.
 // flop-voucher-tracker mcp [--serve]             — stdio MCP server (read-only, keyless).
 // Read-only and keyless: never opens a session or spends FLOP.
@@ -42,6 +44,7 @@ const usage = () => {
     "  flop-voucher-tracker prove <ss58>[,<ss58>...]",
     "  flop-voucher-tracker prove-vouchers <ss58> [--receipts <0xid,0xid...>]",
     "  flop-voucher-tracker prove-claim-basis <ss58> [--samples K] [--spacing M] [--remark <block:index>]... [--rpc2 <https url>]",
+    "  flop-voucher-tracker prove-window <ss58> [--from <n|0x..>] [--to <n|0x..>] [--span N] [--every-block] [--link|--no-link] [--extrinsic <block:index>]... [--rpc2 <https url>]",
     "  flop-voucher-tracker claim-remark --action bind|pledge --evm <0x..> --evm-chain-id <n> --nonce <n> [--contract <0x..>] [--note <0x..>]",
     "  flop-voucher-tracker verify <citation.json|-> [--offline] [--rpc <https url>] [--rpc2 <https url>] [--require-sources <n>]",
     "  flop-voucher-tracker mcp [--serve]",
@@ -53,6 +56,7 @@ const usage = () => {
     "  prove     storage proof of System::Account at the FINALIZED head (AlephBFT, reorg depth 0)",
     "  prove-vouchers  storage proof of the account's voucher balance under every Ledger instrument (instrument set proven complete)",
     "  prove-claim-basis  K voucher samples at K finalized blocks (sizing = window minimum) plus optional proven FLOPCLAIM remarks; read-only",
+    "  prove-window  proven absence across a block window: range proofs of Ledger::Credits at two (or every) finalized state roots, linked headers, nonce-counted signed extrinsics; read-only",
     "  claim-remark  builds a FLOPCLAIM payload for you to submit yourself; no network, never signs",
     "  verify    exit 0 valid, 1 invalid, 3 proof valid but finality unchecked or not finalized on that node",
     "  mcp       stdio MCP server (read-only). Prints help on a terminal; pass --serve to force stdio.",
@@ -67,7 +71,7 @@ if (cmd === "mcp") {
   // Stdio serve must keep this process alive; exiting here would close the server.
   if (out.mode !== "serve") process.exit(0);
 } else {
-  const KNOWN = new Set(["alerts", "check", "starter-slots", "slots", "leaderboard", "ref", "referrals", "sponsored", "prove", "prove-vouchers", "prove-claim-basis", "claim-remark", "verify"]);
+  const KNOWN = new Set(["alerts", "check", "starter-slots", "slots", "leaderboard", "ref", "referrals", "sponsored", "prove", "prove-vouchers", "prove-claim-basis", "prove-window", "claim-remark", "verify"]);
   const sub = KNOWN.has(cmd) ? (cmd === "slots" ? "starter-slots" : cmd) : "check";
   const args = sub === cmd || cmd === "slots" ? rest : [cmd, ...rest];
 
@@ -76,11 +80,11 @@ if (cmd === "mcp") {
     return i >= 0 ? args[i + 1] : null;
   }
   // Flags that take a value; their values are never read as addresses.
-  const VALUE_FLAGS = new Set(["--model", "--origin", "--newcomer", "--rpc", "--rpc2", "--receipts", "--samples", "--spacing", "--remark", "--require-sources", "--action", "--evm", "--evm-chain-id", "--nonce", "--contract", "--note", "--genesis"]);
+  const VALUE_FLAGS = new Set(["--model", "--origin", "--newcomer", "--rpc", "--rpc2", "--receipts", "--samples", "--spacing", "--remark", "--require-sources", "--action", "--evm", "--evm-chain-id", "--nonce", "--contract", "--note", "--genesis", "--from", "--to", "--span", "--extrinsic"]);
   const multi = (name) => args.flatMap((a, i) => (a === name && args[i + 1] != null ? String(args[i + 1]).split(",") : [])).filter(Boolean);
   const positional = args.filter((a, i) => !a.startsWith("--") && !VALUE_FLAGS.has(args[i - 1]));
   const addresses = positional.join(",");
-  if ((sub === "check" || sub === "alerts" || sub === "ref" || sub === "referrals" || sub === "sponsored" || sub === "prove" || sub === "prove-vouchers" || sub === "prove-claim-basis" || sub === "verify") && !addresses) { usage(); process.exit(2); }
+  if ((sub === "check" || sub === "alerts" || sub === "ref" || sub === "referrals" || sub === "sponsored" || sub === "prove" || sub === "prove-vouchers" || sub === "prove-claim-basis" || sub === "prove-window" || sub === "verify") && !addresses) { usage(); process.exit(2); }
   const intFlag = (name) => { const v = flag(name); if (v == null) return undefined; if (!/^\d+$/.test(v)) { console.log(JSON.stringify({ error: `${name} must be a whole number` })); process.exit(2); } return Number(v); };
 
   const base = defaultConfig();
@@ -110,6 +114,20 @@ if (cmd === "mcp") {
     } catch (e) {
       console.log(JSON.stringify({ error: String(e?.message ?? e), proof: null }, null, 2));
       process.exit(/SS58|address|samples|spacing|remark hint|at most|rpc url|exactly one/.test(String(e?.message)) ? 2 : 1);
+    }
+  } else if (sub === "prove-window") {
+    const app = createApp({ ...base, pollMs: 0 });
+    const ref = (name) => { const v = flag(name); if (v == null) return null; if (/^0x[0-9a-fA-F]{64}$/.test(v)) return v.toLowerCase(); if (/^\d+$/.test(v)) return Number(v); console.log(JSON.stringify({ error: `${name} must be a block number or 0x block hash` })); process.exit(2); };
+    try {
+      const citation = await app.proveWindow(addresses, {
+        from: ref("--from"), to: ref("--to"), span: intFlag("--span") ?? null, everyBlock: args.includes("--every-block"),
+        link: args.includes("--link") ? true : args.includes("--no-link") ? false : null,
+        extrinsics: multi("--extrinsic"), rpcUrls: multi("--rpc2"),
+      });
+      console.log(JSON.stringify(citation, null, 2));
+    } catch (e) {
+      console.log(JSON.stringify({ error: String(e?.message ?? e), proof: null }, null, 2));
+      process.exit(/SS58|address|span|window|every_block|link|hint|at most|rpc url|exactly one|block number|above the finalized/.test(String(e?.message)) ? 2 : 1);
     }
   } else if (sub === "claim-remark") {
     const app = createApp({ ...base, pollMs: 0 });

@@ -28,6 +28,9 @@ services:
       # Per-client requests per minute on /mcp and /api/prove, which make several RPC calls each.
       - key: RATE_LIMIT_PER_MIN
         value: "30"
+      # Window proofs (0.10.0): every_block mode proves each block one by one; keep it small on the free plan.
+      - key: WINDOW_MAX_DENSE_BLOCKS
+        value: "16"
       # testnet.flop.network answers 429 under load: one finalized-head read per 10 s, 5 s timeout, no retry storm.
       - key: HEAD_CACHE_MS
         value: "10000"

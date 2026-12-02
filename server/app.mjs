@@ -33,6 +33,7 @@ import { parseReferralSettledEvents, sponsoredSessionsForWallet, SPONSORED_LIMIT
 import { createHeadReader, dataPathFor, DEFAULT_RPC_URL, DEFAULT_HEAD_CACHE_MS } from "../src/provenance.mjs";
 import { createRpc, citeAccounts, citeVouchers, verifyCitation, MAX_ADDRESSES as PROOF_MAX_ADDRESSES, MAX_RECEIPTS } from "../src/chain-proof.mjs";
 import { citeClaimBasis, verifyClaimBasis, publicHttpsUrl, CLAIM_BASIS_SCHEMA, MAX_CROSS_RPCS } from "../src/claim-basis.mjs";
+import { citeWindow, verifyWindow, WINDOW_SCHEMA, MAX_DENSE_BLOCKS } from "../src/window-proof.mjs";
 import { buildClaimRemark } from "../src/claim-remark.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -81,6 +82,8 @@ export function defaultConfig(env = process.env) {
     // Other FLOP RPC nodes (public https, comma separated) that claim-basis proofs ask to confirm each cited block.
     crossRpcUrls: String(env.FLOP_CROSS_RPC_URLS ?? "").split(",").map((u) => u.trim()).filter(Boolean).map((u) => publicHttpsUrl(u)).filter((r) => r.ok).map((r) => r.url).slice(0, MAX_CROSS_RPCS),
     claimBasisMaxConcurrent: Number(env.CLAIM_BASIS_MAX_CONCURRENT ?? 2),
+    // Window proofs (0.10.0): how many blocks one every_block proof may prove one by one (each is a read proof).
+    windowMaxDenseBlocks: Math.min(Math.max(Number(env.WINDOW_MAX_DENSE_BLOCKS ?? MAX_DENSE_BLOCKS) || MAX_DENSE_BLOCKS, 2), MAX_DENSE_BLOCKS),
     // false: refuse caller-supplied RPC urls (rpc_url, rpc_urls, --rpc2) so a public instance never connects to hosts chosen by a caller.
     allowUserRpcUrls: env.ALLOW_USER_RPC_URLS !== "0",
     headCacheMs: Number(env.HEAD_CACHE_MS ?? DEFAULT_HEAD_CACHE_MS),
@@ -166,6 +169,11 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
   async function verify(citation, { offline = false, rpcUrl = null, rpcUrls = [], requireSources = 1 } = {}) {
     if (rpcUrl && !offline) { const u = publicHttpsUrl(rpcUrl); if (!u.ok) throw new Error(`rpc url ${String(rpcUrl).slice(0, 80)}: ${u.error}`); if (config.allowUserRpcUrls === false) throw new Error(USER_RPC_REFUSED); }
     const rpc = offline ? null : rpcUrl ? createRpc({ rpcUrl, fetchImpl, timeoutMs: 10_000 }) : chainRpc;
+    if (citation?.schema === WINDOW_SCHEMA) {
+      const extra = offline ? [] : crossRpcsFrom(rpcUrls);
+      const rpcs = offline ? [] : [rpc, ...(rpcUrl ? [] : configCrossRpcs()), ...extra];
+      return verifyWindow(citation, { rpcs, offline, requireSources: Number.isInteger(requireSources) ? Math.min(Math.max(requireSources, 1), MAX_CROSS_RPCS + 1) : 1 });
+    }
     if (citation?.schema === CLAIM_BASIS_SCHEMA) {
       const extra = offline ? [] : crossRpcsFrom(rpcUrls);
       const rpcs = offline ? [] : [rpc, ...(rpcUrl ? [] : configCrossRpcs()), ...extra];
@@ -205,6 +213,29 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     claimInflight++;
     try {
       return await citeClaimBasis(valid[0], { rpc: chainRpc, crossRpcs: cross, now, samples: samples ?? undefined, spacing: spacing ?? undefined, remarks: hints });
+    } finally { claimInflight--; }
+  }
+
+  /**
+   * Window proof (0.10.0): proven absence across blocks (from, to] for one account: Merkle range proofs of
+   * Ledger::Credits and Ledger::Instruments plus the account's voucher, hold, nonce and runtime entries at two
+   * state roots (or every block with everyBlock), linked headers, and optional signed-extrinsic hints counted
+   * against the nonce. Shares the claim-basis concurrency cap. Throws on bad input, a refusal or RPC failure.
+   */
+  async function proveWindow(addressParam = "", { from = null, to = null, span = null, everyBlock = false, link = null, extrinsics = [], rpcUrls = [] } = {}) {
+    if (config.demo) throw new Error("demo mode: no chain read, so no proof");
+    const { valid, invalid } = parseAddressList(addressParam, { max: 1 });
+    if (invalid.length) throw new Error(`not a valid SS58 address: ${invalid[0].address} (${invalid[0].reason})`);
+    if (valid.length !== 1) throw new Error("give exactly one SS58 address");
+    const hints = (Array.isArray(extrinsics) ? extrinsics : String(extrinsics ?? "").split(",")).map((r) => String(r).trim()).filter(Boolean);
+    const cross = [...configCrossRpcs(), ...crossRpcsFrom(rpcUrls)].slice(0, MAX_CROSS_RPCS);
+    const cap = config.windowMaxDenseBlocks ?? MAX_DENSE_BLOCKS;
+    if (everyBlock && span != null && Number(span) + 1 > cap) throw new Error(`every_block: at most ${cap} blocks on this server (span <= ${cap - 1})`);
+    if (claimInflight >= Math.max(1, config.claimBasisMaxConcurrent ?? 2)) throw new Error("busy: too many claim-basis or window proofs in flight; retry shortly");
+    claimInflight++;
+    try {
+      const c = await citeWindow(valid[0], { rpc: chainRpc, crossRpcs: cross, now, from, to, span, everyBlock: !!everyBlock, link, extrinsics: hints, maxDense: cap });
+      return c;
     } finally { claimInflight--; }
   }
 
@@ -963,6 +994,22 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
           return send(res, /^busy/.test(m) ? 503 : /SS58|address|samples|spacing|remark hint|at most|rpc url|exactly one|caller-supplied/.test(m) ? 400 : 502, { error: m, proof: null });
         }
       }
+      if (url.pathname === "/api/prove-window") {
+        try {
+          const q = url.searchParams;
+          const num = (k) => (q.get(k) ? (/^0x/i.test(q.get(k)) ? q.get(k) : Number(q.get(k))) : null);
+          return send(res, 200, await proveWindow(q.get("address") ?? "", {
+            from: num("from"), to: num("to"), span: q.get("span") ? Number(q.get("span")) : null,
+            everyBlock: q.get("every_block") === "1" || q.get("every_block") === "true",
+            link: q.get("link") == null ? null : q.get("link") === "1" || q.get("link") === "true",
+            extrinsics: q.get("extrinsics") ?? "",
+            rpcUrls: q.get("rpc2") ?? "",
+          }));
+        } catch (e) {
+          const m = String(e?.message ?? e);
+          return send(res, /^busy/.test(m) ? 503 : /SS58|address|span|from|to\b|window|every_block|link|hint|at most|rpc url|exactly one|caller-supplied|block number|above the finalized/.test(m) ? 400 : 502, { error: m, proof: null });
+        }
+      }
       if (url.pathname === "/api/claim-remark") {
         try {
           const q = url.searchParams;
@@ -1013,6 +1060,7 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     proveBalances,
     proveVouchers,
     proveClaimBasis,
+    proveWindow,
     claimRemark,
     verify,
     get fetches() { return { ...fetches }; },

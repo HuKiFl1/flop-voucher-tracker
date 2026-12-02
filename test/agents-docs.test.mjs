@@ -13,7 +13,7 @@ const agents = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
 const skill = readFileSync(new URL("../SKILL.md", import.meta.url), "utf8");
 const skillCopy = readFileSync(new URL("../skills/flop-voucher-tracker/SKILL.md", import.meta.url), "utf8");
 
-const CLI_SUBCOMMANDS = ["check", "alerts", "starter-slots", "leaderboard", "ref", "referrals", "sponsored", "prove-claim-basis", "claim-remark", "mcp"];
+const CLI_SUBCOMMANDS = ["check", "alerts", "starter-slots", "leaderboard", "ref", "referrals", "sponsored", "prove-claim-basis", "prove-window", "claim-remark", "mcp"];
 
 test("SKILL.md frontmatter has name and description, and the skills/ copy matches", () => {
   assert.equal(skill, skillCopy);
@@ -109,5 +109,17 @@ test("docs describe claim basis (0.9.0): tools, route, limits and the no-lock ca
   }
   for (const doc of [readme, agents]) for (const f of ["/api/prove-claim-basis", "/api/claim-remark", "FLOP_CROSS_RPC_URLS", "remark_hints_rejected", "claim-basis@1", "DNS rebinding"]) assert.ok(doc.includes(f), f);
   assert.match(changelog, /^## 0\.9\.0/m);
-  assert.equal(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version, "0.9.0");
+});
+
+test("docs describe window proofs (0.10.0): tool, route, range proofs, gap states and the intra-block limit", () => {
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  const llms = readFileSync(new URL("../llms.txt", import.meta.url), "utf8");
+  const changelog = readFileSync(new URL("../CHANGELOG.md", import.meta.url), "utf8");
+  for (const [name, doc] of [["README", readme], ["AGENTS", agents], ["SKILL", skill], ["llms", llms]]) {
+    for (const f of ["prove_window", "range proof", "Ledger::Credits", "empty_at_proven_blocks_only", "not_empty", "nonce", "inside one block"]) assert.ok(doc.toLowerCase().includes(f.toLowerCase()), `${name} mentions ${f}`);
+  }
+  for (const doc of [readme, agents]) for (const f of ["/api/prove-window", "window-proof@1", "every_block", "LastRuntimeUpgrade", "incomplete_proof", "WINDOW_MAX_DENSE_BLOCKS"]) assert.ok(doc.includes(f), f);
+  assert.match(agents, /flop-voucher-tracker prove-window\b/);
+  assert.match(changelog, /^## 0\.10\.0/m);
+  assert.equal(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version, "0.10.0");
 });

@@ -180,6 +180,7 @@ export const SOURCE_SPECS = {
   chainProof: { kind: "chain", what: "System::Account and Timestamp::Now with a storage proof (state_getReadProof) at the finalized head, checked against the header's state_root before it is returned", configKey: "rpcUrl" },
   voucherProof: { kind: "chain", what: "Ledger::Instruments (+ counter), Assets::Asset, Assets::Account, Holder::BalancesOnHold, Ledger::CounterForCredits and any listed Ledger::Credits entries, with one storage proof (state_getReadProof) at the finalized head, checked against the header's state_root before it is returned", configKey: "rpcUrl" },
   claimBasisProof: { kind: "chain", what: "K voucher storage proofs (Assets::Account and the rest of prove_vouchers) at K finalized blocks, plus optional FLOPCLAIM remark extrinsics proven against extrinsics_root, each block cross-checked on any configured extra node, all checked locally before they are returned", configKey: "rpcUrl" },
+  windowProof: { kind: "chain", what: "Merkle range proofs of Ledger::Credits and Ledger::Instruments plus the account's Assets::Account, Holder::BalancesOnHold, System::Account and System::LastRuntimeUpgrade at two (or every) finalized blocks, the headers between them, and optional signed extrinsics proven against extrinsics_root, all checked locally before they are returned", configKey: "rpcUrl" },
   claimRemark: { kind: "none", what: "a FLOPCLAIM remark payload built from the arguments; no network, never signs" },
   citationCheck: { kind: "chain", what: "the citation you pass in, checked offline (header hash, trie proof) and then against the RPC (header by hash, canonical hash, finalized head)", configKey: "rpcUrl" },
 };
@@ -199,6 +200,7 @@ export const TOOL_DATA_PATHS = {
   verify_citation: ["citationCheck"],
   prove_claim_basis: ["claimBasisProof"],
   claim_remark: ["claimRemark"],
+  prove_window: ["windowProof"],
   // CLI-only commands.
   alerts: ["alertState", "faucet", "vouchers", "txs"],
 };
@@ -213,6 +215,7 @@ export const TOOL_NOTES = {
   verify_citation: "The verdict is about the cited block only, never the current state.",
   prove_claim_basis: "Proven: voucher balances at several finalized blocks (the sizing figure is the window minimum), and any listed FLOPCLAIM remark from the account (a signed extrinsic proven against extrinsics_root). Sizing input only: nothing on FLOP locks a voucher, so the account could pledge the same proceeds elsewhere.",
   claim_remark: "No network. Builds the payload; the account holder submits it from their own wallet.",
+  prove_window: "Proven: what touched the account's voucher position between two finalized blocks (or at every block with every_block). result.gap is empty only when every block is proven and every signed extrinsic from the account is accounted for; `open` lists what is not ruled out (a credit created and settled inside one block is never in a state root).",
 };
 
 function publicUrl(config, key) {

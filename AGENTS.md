@@ -66,6 +66,7 @@ flop-voucher-tracker sponsored <ss58>
 flop-voucher-tracker prove <ss58>[,<ss58>...]
 flop-voucher-tracker prove-vouchers <ss58> [--receipts <0xid,0xid...>]
 flop-voucher-tracker prove-claim-basis <ss58> [--samples K] [--spacing M] [--remark <block:index>]... [--rpc2 <https url>]
+flop-voucher-tracker prove-window <ss58> [--from <n|0x..>] [--to <n|0x..>] [--span N] [--every-block] [--link|--no-link] [--extrinsic <block:index>]... [--rpc2 <https url>]
 flop-voucher-tracker claim-remark --action bind|pledge --evm <0x..> --evm-chain-id <n> --nonce <n> [--contract <0x..>] [--note <0x..>]
 flop-voucher-tracker verify <citation.json|-> [--offline] [--rpc <https url>]
 flop-voucher-tracker mcp [--serve]
@@ -365,6 +366,7 @@ The dashboard process (`npm start`) is a Node HTTP server: JSON under `/api/*`, 
 | `GET /api/prove?address=a,b` | Storage-proof citation of on-chain balances at the finalized block (up to 16 addresses). 400 bad address, 502 RPC failure (`proof: null`) |
 | `GET /api/prove-vouchers?address=a&receipts=0x..,0x..` | Voucher citation for one address at the finalized block (see Voucher proofs). 400 bad address or receipt id, 502 RPC failure (`proof: null`) |
 | `GET /api/prove-claim-basis?address=a&samples=&spacing=&remarks=<block:index,...>&rpc2=` | Claim-basis citation for one address (0.9.0, see Claim basis): K finalized voucher samples, window-minimum sizing, proven FLOPCLAIM remarks, binding and liens. 400 bad input, 503 busy (retry), 502 RPC failure (`proof: null`) |
+| `GET /api/prove-window?address=a&from=&to=&span=&every_block=1&link=&extrinsics=<block:index,...>&rpc2=` | Window citation for one address (0.10.0, see Window proofs): proven absence across blocks (from, to] with Merkle range proofs at two or every finalized state root, linked headers and nonce-counted signed extrinsics. 400 bad input, 503 busy (retry), 502 RPC failure (`proof: null`) |
 | `GET /api/claim-remark?action=&evm_address=&evm_chain_id=&nonce=&contract=&note_id=` | Builds a FLOPCLAIM remark payload for you to submit yourself; no network, never signs. 400 bad input |
 | `GET /api/head?tool=<name>` | The finalized chain head (with `state_root`) and data path every tool attaches as `provenance` (omit `tool` for the head only) |
 | `GET /api/health` | `{ "ok": true, "samples": <faucet history length> }` |
@@ -432,14 +434,15 @@ Or, from a checkout: `"command": "node"`, `"args": ["bin/flop-voucher-tracker-mc
 | `prove_balance` | `address` (required) | **Proven** on-chain balance and nonce: a storage-proof citation at the finalized block (see Storage proofs and finality) |
 | `prove_vouchers` | `address` (required), `receipts?` (up to 64 `Ledger::Credits` ids) | **Proven** voucher balances per leg, holds, network supply and optional pending receipts: a voucher citation at the finalized block (see Voucher proofs) |
 | `prove_claim_basis` | `address` (required), `samples?` (1-8), `spacing?`, `remarks?` (`<block>:<index>` hints), `rpc_urls?` (public https) | **Proven** claim basis (0.9.0): K voucher citations at K finalized blocks, the window-minimum Agent balance as the sizing figure, optional proven `FLOPCLAIM` remarks (bind / pledge) with binding and liens. Sizing input only: nothing on FLOP locks a voucher |
+| `prove_window` | `address` (required), `from?`, `to?` (block number or hash), `span?`, `every_block?`, `link?`, `extrinsics?` (`<block>:<index>` hints), `rpc_urls?` | **Proven** absence across a window (0.10.0): range proofs of `Ledger::Credits` and the account's voucher, hold, nonce and runtime entries at two (or every) finalized state roots, linked headers, nonce-counted signed extrinsics. `result.gap`: `empty` / `not_empty` / `empty_at_proven_blocks_only` |
 | `claim_remark` | `action` (`bind`/`pledge`), `evm_address`, `evm_chain_id`, `nonce` (all required), `contract?`, `note_id?`, `genesis?` | Builds a `FLOPCLAIM` remark payload and call data for you to submit yourself from your own wallet. No network; never signs |
-| `verify_citation` | `citation` (object or JSON text, required), `offline?`, `rpc_url?` (public https), `rpc_urls?`, `require_sources?` (claim-basis citations: distinct nodes that must confirm every block) | Verdict `valid` / `invalid` / `proof_valid_finality_unchecked` / `not_finalized_on_node`, with every check named |
+| `verify_citation` | `citation` (object or JSON text, required), `offline?`, `rpc_url?` (public https), `rpc_urls?`, `require_sources?` (claim-basis and window citations: distinct nodes that must confirm every block) | Verdict `valid` / `invalid` / `proof_valid_finality_unchecked` / `not_finalized_on_node`, with every check named |
 | `starter_slots` | `address?`, `model?` | Advertised starter sessions and an optional per-wallet choice. Never opens a session |
 | `leaderboard` | `address?`, `limit?` (1–100) | Public ranking by Agent vouchers, observed settled sessions and referrals settled |
 | `referral_link` | `address` (sponsor, required), `origin?` | A keyless `?ref=<sponsor>` URL and the four newcomer steps |
 | `referrals` | `address` (sponsor, required), `newcomer?` | Settled and pending referrals attributed from public transfers |
 
-This release registers all twelve tools. Prefer `check_wallet` for a one-shot view. Each tool returns a JSON text payload with a `provenance` object (see below). Invalid addresses fail without hitting the network.
+This release registers all fifteen tools. Prefer `check_wallet` for a one-shot view. Each tool returns a JSON text payload with a `provenance` object (see below). Invalid addresses fail without hitting the network.
 
 ### Provenance (every tool and CLI output)
 
@@ -571,6 +574,34 @@ Verdicts: `valid` (terminal), `invalid` (terminal; names the failed check), `pro
 - A server run with `ALLOW_USER_RPC_URLS=0` (the hosted default) refuses caller-supplied RPC urls and uses only its configured nodes. Extra RPC URLs and `rpc_url` must be public https (no credentials, no IP literals, no private or local hosts, port 443). That cannot stop DNS rebinding: do not run this server with network access to private services you would not expose.
 
 
+### Window proofs (0.10.0)
+
+**What it is for.** A claim-basis sample pins one block hash and state root, so it shows what was there *at that block*. It does not show what happened *between* two samples: an empty gap and a gap nobody read look the same. A window proof answers "did anything touch this account's voucher position in blocks (from, to]?" with proven absence, not just presence.
+
+**Prove:** `prove_window` (MCP), `prove-window <ss58> [--from <n|0x..>] [--to <n|0x..>] [--span N] [--every-block] [--link|--no-link] [--extrinsic <block:index>]... [--rpc2 <https url>]` (CLI) or `GET /api/prove-window?address=&from=&to=&span=&every_block=1&link=&extrinsics=<block:index,...>&rpc2=` returns a window citation (`schema: flop-voucher-tracker/window-proof@1`). `to` defaults to the finalized head and `from` to `to - span` (span default 600, one claim-basis sample gap).
+
+| Field | Meaning |
+| --- | --- |
+| `anchors[]` | one `state_getReadProof` per proven block (the two ends, or every block with `every_block`, at most 120). Each holds a **Merkle range proof** of the whole `Ledger::Credits` map (every pending credit, proven complete; an empty map is proven empty) and of `Ledger::Instruments` (the leg set, cross-checked with its counter), plus point proofs of the account's `Assets::Account` and `Holder::BalancesOnHold` per leg, its `System::Account` (nonce) and `System::LastRuntimeUpgrade` |
+| `headers[]` | the headers from..to, each hashing to the next one's `parent_hash` (`linked: true`), so no block in the window is missing or swapped and `from` is provably an ancestor of `to` offline. On by default up to 128 blocks, `link=true` up to 4096; `link=false` carries only the ends |
+| `extrinsics[]` | optional signed extrinsics **from this account** in the window (`<block>:<index>` hints), each proven against `extrinsics_root`. Hints that do not prove are in `extrinsic_hints_rejected` |
+| `result.gap` | `empty`: every block in the window is proven, nothing touched the account, and every signed extrinsic from it is accounted for. `not_empty`: something did (see `findings`). `empty_at_proven_blocks_only`: nothing at the proven blocks, but something is not ruled out (see `open`) |
+| `result.findings[]` | block-dated: `pending_credit` (a credit naming the account), `balance_change` / `hold_change` (per leg, with the two blocks it lies between), `claim_remark` (a proven FLOPCLAIM bind or pledge), `signed_extrinsic`, `nonce_reset` |
+| `result.signed_extrinsics` | `nonce_to - nonce_from` is the exact number of signed extrinsics the account got included in the window. `none` (0: no FLOPCLAIM remark can exist in the window), `all_accounted` (every one is proven, so its remarks are all of them), `unaccounted`, or `unknown_nonce_reset` (the account was reaped and recreated) |
+| `result.open[]` | what the proof does not rule out, in plain words |
+
+**Why two roots are not enough on their own, and what covers the rest.** Two roots anchor the ends. Transitions in between are covered three ways: `every_block` proves the same range and point set at every block in the window (a credit or balance change that comes and goes between two samples is caught at block level); the monotone account nonce counts signed extrinsics across the window from the two ends alone; and an equal `System::LastRuntimeUpgrade` at both ends shows there was no runtime upgrade in between (spec versions only go up), so storage layout is the same at every block. A runtime change inside the window fails closed.
+
+**Verify:** `verify_citation` / `verify <file>` detect the schema. They re-hash every header, re-walk every range and point proof against its `state_root` with keys derived locally (a node missing from a range proof is `incomplete_proof`, never "empty"), prove each extrinsic's inclusion and signer, recompute `result` exactly, then ask each node about the newest block (enough when linked: a finalized block's ancestors are finalized) or both ends when unlinked. `require_sources` / `--require-sources 2` and `rpc_urls` / `--rpc2` work as for claim basis. Verdicts: `valid` and `invalid` are terminal; `proof_valid_finality_unchecked` and `not_finalized_on_node` mean retry.
+
+**Rules it follows.** Finalized only (AlephBFT, reorg depth assumed 0, never the best head); every read pinned to a block hash and its `state_root`; block-dated (height, then extrinsic index); order independent (anchors, headers and extrinsics are sets: shuffle or duplicate them and the result does not change; two blocks at one height are `invalid`); terminal verdicts never downgrade, and more evidence only moves `empty_at_proven_blocks_only` to `empty` or `not_empty`, never `not_empty` back to empty.
+
+**Limits, stated plainly.**
+- State exists per block. A credit created and settled inside one block's execution never appears in any state root; ruling that out needs a per-block `System::Events` proof (not in 0.10.0). At the blocks checked for this release `Ledger::Credits` was always empty, so in practice a voucher arrival shows up as a `balance_change`.
+- Endpoint mode (no `every_block`) does not rule out a balance that moved and came back between the ends; `gap` says `empty_at_proven_blocks_only` and `open` says why.
+- Nonce counting assumes `CheckNonce` (one increment per included signed extrinsic) and no reaping; a nonce that goes down is reported and makes the count unknown. Remarks dispatched through a proxy or multisig are not signed by the account and are not FLOPCLAIM remarks.
+- More than 256 pending credits at a proven block is refused rather than truncated. Finality is the node's answer, not an AlephBFT justification checked here. Each proven block costs one read proof (about 19 KB, a few seconds on the public node); the hosted copy caps `every_block` with `WINDOW_MAX_DENSE_BLOCKS` (16) and a window proof costs 10 limiter hits.
+
 ### Data path per tool
 
 | Tool | Payload read from | Refresh |
@@ -587,6 +618,7 @@ Verdicts: `valid` (terminal), `invalid` (terminal; names the failed check), `pro
 | `prove_balance` | **Proven.** `System::Account` + `Timestamp::Now` with `state_getReadProof` at the finalized head (`FLOP_RPC_URL`) | Live on every call, never cached |
 | `prove_vouchers` | **Proven.** `Ledger::Instruments` (+ counter), `Assets::Asset`, `Assets::Account`, `Holder::BalancesOnHold`, `Ledger::CounterForCredits` and any listed `Ledger::Credits` with one `state_getReadProof` at the finalized head; instrument ids are listed with `state_getKeysPaged` and then proven complete | Live on every call, never cached |
 | `prove_claim_basis` | **Proven.** K x the `prove_vouchers` storage set at K finalized blocks, plus optional remark extrinsics proven against `extrinsics_root` (`chain_getBlock`), each block confirmed on every configured node | Live on every call, never cached |
+| `prove_window` | **Proven.** One `state_getReadProof` per proven block (range proofs of `Ledger::Credits` and `Ledger::Instruments`, keys listed with `state_getKeysPaged` and then proven complete; point proofs of the account entries), `chain_getHeader` for every linked block, `chain_getBlock` for extrinsic hints | Live on every call, never cached |
 | `claim_remark` | None. Built from the arguments; no network | n/a |
 | `verify_citation` | The citation you pass in (offline checks), then the RPC: header by hash, canonical hash, finalized head | Live on every call |
 
@@ -616,7 +648,7 @@ A free public instance is intended at `https://flop-voucher-tracker.onrender.com
 
 - Check it is up: `GET https://flop-voucher-tracker.onrender.com/api/health` returns `{"ok":true,...}`. The free plan sleeps after 15 minutes idle; the first request can take about a minute, so retry once before concluding it is down. If it stays down, run locally with `npx -y github:HuKiFl1/flop-voucher-tracker mcp`.
 - Remote MCP: `POST https://flop-voucher-tracker.onrender.com/mcp` (streamable HTTP, stateless, JSON responses, no sessions). Claude Code: `claude mcp add --transport http flop-voucher-tracker https://flop-voucher-tracker.onrender.com/mcp`. Cursor: `{ "mcpServers": { "flop-voucher-tracker": { "url": "https://flop-voucher-tracker.onrender.com/mcp" } } }`. Same read-only tools as stdio, including `prove_balance` and `verify_citation`. `GET /mcp` is 405 by design.
-- Limits: `/mcp` and `/api/prove` are rate limited per client (30/min). On `429`, wait `Retry-After` seconds. The chain head is cached for 10 s and `provenance` says whether it was `live-rpc` or `cache`. If the RPC is rate limiting, `provenance.status` is `stale` or `unknown`: report that, do not cite a block.
+- Limits: `/mcp` and the proof routes are rate limited per client (30/min; a claim-basis proof costs 5 hits and a window proof 10; `every_block` is capped at `WINDOW_MAX_DENSE_BLOCKS`, 16 on the hosted copy). On `429`, wait `Retry-After` seconds. The chain head is cached for 10 s and `provenance` says whether it was `live-rpc` or `cache`. If the RPC is rate limiting, `provenance.status` is `stale` or `unknown`: report that, do not cite a block.
 - History (faucet uptime, dashboard series, alert baselines) resets whenever the free instance restarts. Live reads are unaffected.
 - Verify a hosted citation yourself: pipe it to `verify` locally (`npx -y github:HuKiFl1/flop-voucher-tracker verify -`). Do not trust the host's own word that a citation is valid.
 - To run your own copy: `https://render.com/deploy?repo=https://github.com/HuKiFl1/flop-voucher-tracker`. A `Dockerfile` is included for Fly, Railway or any container host. Vercel, Netlify and Cloudflare Pages are not drop-ins: this is a long-running Node server, not a static site or short-lived function. Locally, `REMOTE_MCP` is off and the server is GET-only.

@@ -10,8 +10,9 @@
 // claims or spends: the tools are the same read-only tools as the stdio server.
 //
 // A small per-client limiter fronts /mcp and the proof routes (/api/prove,
-// /api/prove-vouchers, /api/prove-claim-basis; the last costs 5 hits because it
-// makes about 5 RPC calls per sample), the routes that make several RPC calls
+// /api/prove-vouchers, /api/prove-claim-basis and /api/prove-window; claim basis
+// costs 5 hits because it makes about 5 RPC calls per sample, a window proof 10
+// because it reads two or more state roots plus linked headers), the routes that make several RPC calls
 // per request, so a public URL cannot be used to hammer
 // the node (which already answers 429 under load). Everything else, and every
 // other method, falls through to the app's own handler untouched.
@@ -20,7 +21,7 @@ import { createTrackerMcpServer } from "../src/mcp.mjs";
 
 const MAX_BODY_BYTES = 256 * 1024;
 /** Proof routes behind the limiter and what one request costs (limiter hits). */
-const PROOF_ROUTES = { "/api/prove": 1, "/api/prove-vouchers": 1, "/api/prove-claim-basis": 5 };
+const PROOF_ROUTES = { "/api/prove": 1, "/api/prove-vouchers": 1, "/api/prove-claim-basis": 5, "/api/prove-window": 10 };
 
 /** Sliding-window limiter keyed by client. `limit` hits per `windowMs`. */
 export function createLimiter({ limit = 30, windowMs = 60_000, now = () => Date.now(), maxKeys = 5000 } = {}) {

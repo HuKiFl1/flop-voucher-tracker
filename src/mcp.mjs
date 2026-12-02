@@ -66,8 +66,8 @@ export function parseSince(since) {
 }
 
 export const CORE_TOOL_NAMES = ["check_wallet", "get_vouchers", "refill_status", "recent_alerts", "sponsored_sessions"];
-/** Storage-proof tools (0.7.0; prove_claim_basis and claim_remark 0.9.0): registered when the app exposes proveBalances() and verify(). */
-export const PROOF_TOOL_NAMES = ["prove_balance", "prove_vouchers", "verify_citation", "prove_claim_basis", "claim_remark"];
+/** Storage-proof tools (0.7.0; prove_claim_basis and claim_remark 0.9.0; prove_window 0.10.0): registered when the app exposes proveBalances() and verify(). */
+export const PROOF_TOOL_NAMES = ["prove_balance", "prove_vouchers", "verify_citation", "prove_claim_basis", "claim_remark", "prove_window"];
 
 /**
  * Optional sibling modules, loaded only if present. Expected (any one export is enough):
@@ -365,6 +365,27 @@ function registerProof(server, app) {
     return answer(app, "prove_claim_basis", async () => ({ citation: await app.proveClaimBasis(a.address, { samples, spacing, remarks: remarks ?? [], rpcUrls: rpc_urls ?? [] }) }));
   });
 
+  const windowOn = typeof app?.proveWindow === "function";
+  if (windowOn) server.registerTool("prove_window", {
+    title: "Prove a window is empty",
+    description: "Did anything touch this FLOP account's voucher position in blocks (from, to]? Proves ABSENCE across a window, not just presence at one block. Returns a window-proof citation: at two FINALIZED state roots (or every block with every_block=true, at most 120) a Merkle RANGE proof of the whole Ledger::Credits map (every pending credit, proven complete; empty is proven empty, not unqueried) and of Ledger::Instruments, plus point proofs of the account's voucher balance and hold per leg, its System::Account nonce and System::LastRuntimeUpgrade; the headers from..to linked by parent hash (default up to 128 blocks, link=true up to 4096); and optional signed-extrinsic hints counted against the nonce (nonce(to) - nonce(from) = signed extrinsics in the window, so a fully accounted set proves there is no other FLOPCLAIM bind or pledge). `result.gap` is \"empty\" (every block proven, nothing found, every signed extrinsic accounted for), \"not_empty\" (block-dated `findings`), or \"empty_at_proven_blocks_only\" (two roots only, or signed extrinsics unaccounted: read `open`). A runtime upgrade inside the window fails closed. Not covered: a credit created and settled inside one block's execution (never in any state root). Verify with verify_citation. Read-only; keyless.",
+    inputSchema: {
+      address: z.string().describe("SS58 wallet address"),
+      from: z.union([z.number().int().min(0), z.string()]).optional().describe("Window start: block number or 0x hash (default: to - span)"),
+      to: z.union([z.number().int().min(0), z.string()]).optional().describe("Window end: block number or 0x hash at or below the finalized head (default: the finalized head)"),
+      span: z.number().int().min(1).max(1000000).optional().describe("Blocks back from `to` when `from` is not given (default 600, one claim-basis sample gap)"),
+      every_block: z.boolean().optional().describe("Prove every block in the window (rules out transients between the ends; at most 120 blocks, less on a hosted copy)"),
+      link: z.boolean().optional().describe("Carry every header from..to so linkage checks offline (default: on up to 128 blocks)"),
+      extrinsics: z.array(z.string()).max(32).optional().describe("Signed extrinsics from the account in the window, as \"<block number or hash>:<extrinsic index>\"; each is proven or rejected, then counted against the nonce"),
+      rpc_urls: z.array(z.string().url()).max(3).optional().describe("Extra public https FLOP RPC nodes asked to confirm the window"),
+    },
+    annotations: READ_ONLY,
+  }, async ({ address, from, to, span, every_block, link, extrinsics, rpc_urls }) => {
+    const a = requireAddress(address);
+    if (!a.ok) return fail(a.error, { address: a.address });
+    return answer(app, "prove_window", async () => ({ citation: await app.proveWindow(a.address, { from: from ?? null, to: to ?? null, span: span ?? null, everyBlock: every_block === true, link: link ?? null, extrinsics: extrinsics ?? [], rpcUrls: rpc_urls ?? [] }) }));
+  });
+
   const remarkOn = typeof app?.claimRemark === "function";
   if (remarkOn) server.registerTool("claim_remark", {
     title: "Build a claim remark",
@@ -383,13 +404,13 @@ function registerProof(server, app) {
 
   server.registerTool("verify_citation", {
     title: "Verify citation",
-    description: "Checks a storage-proof citation (from prove_balance / prove_vouchers / prove_claim_basis, the `prove` / `prove-vouchers` / `prove-claim-basis` CLI, or GET /api/prove / /api/prove-vouchers / /api/prove-claim-basis). For claim-basis citations it verifies every sample on its own, recomputes the basis from the samples (order independent), proves every remark's inclusion and signer, recomputes binding and liens, and asks each node about every cited block (require_sources: how many distinct nodes must confirm). For voucher citations it also recomputes the voucher summary from the proven items: the instrument set must be complete, each receipt must pay the cited account and be counted once, and the summary must match exactly. Offline: the header fields must hash to block.hash, each storage key is re-derived, and the proof must give each value under block.state_root. Online (unless offline=true): re-fetches the header by hash and confirms genesis, the canonical hash at that height, and that the block is finalized. Verdict: valid | invalid | proof_valid_finality_unchecked | not_finalized_on_node. The answer is about the cited block, never the current state. Read-only.",
+    description: "Checks a storage-proof citation (from prove_balance / prove_vouchers / prove_claim_basis / prove_window, the `prove` / `prove-vouchers` / `prove-claim-basis` / `prove-window` CLI, or GET /api/prove / /api/prove-vouchers / /api/prove-claim-basis / /api/prove-window). For window proofs it re-hashes every header, re-walks every range and point proof against its state_root (keys derived locally; a missing node is incomplete, never empty), proves each extrinsic's inclusion and signer, recomputes the window result (linkage, uniform runtime and instruments, nonce accounting) and asks each node about the newest block (or both ends when unlinked). For claim-basis citations it verifies every sample on its own, recomputes the basis from the samples (order independent), proves every remark's inclusion and signer, recomputes binding and liens, and asks each node about every cited block (require_sources: how many distinct nodes must confirm). For voucher citations it also recomputes the voucher summary from the proven items: the instrument set must be complete, each receipt must pay the cited account and be counted once, and the summary must match exactly. Offline: the header fields must hash to block.hash, each storage key is re-derived, and the proof must give each value under block.state_root. Online (unless offline=true): re-fetches the header by hash and confirms genesis, the canonical hash at that height, and that the block is finalized. Verdict: valid | invalid | proof_valid_finality_unchecked | not_finalized_on_node. The answer is about the cited block, never the current state. Read-only.",
     inputSchema: {
       citation: z.union([z.string(), z.record(z.string(), z.any())]).describe("The citation object, or its JSON text"),
       offline: z.boolean().optional().describe("Skip the RPC checks (finality stays unchecked)"),
       rpc_url: z.string().url().optional().describe("Another public https FLOP RPC to check finality against (default: this server's FLOP_RPC_URL)"),
-      rpc_urls: z.array(z.string().url()).max(3).optional().describe("Claim-basis citations only: extra public https nodes, each asked about every cited block (distinct hosts count once)"),
-      require_sources: z.number().int().min(1).max(4).optional().describe("Claim-basis citations only: how many distinct nodes must confirm every cited block for a valid verdict (default 1; use 2 for two independent RPCs)"),
+      rpc_urls: z.array(z.string().url()).max(3).optional().describe("Claim-basis and window citations only: extra public https nodes, each asked about every cited block (distinct hosts count once)"),
+      require_sources: z.number().int().min(1).max(4).optional().describe("Claim-basis and window citations only: how many distinct nodes must confirm every cited block for a valid verdict (default 1; use 2 for two independent RPCs)"),
     },
     annotations: READ_ONLY,
   }, async ({ citation, offline, rpc_url, rpc_urls, require_sources }) => {
@@ -398,7 +419,7 @@ function registerProof(server, app) {
     if (rpc_url) { const u = publicHttpsUrl(rpc_url); if (!u.ok) return fail(`rpc_url ${u.error}`); }
     return answer(app, "verify_citation", () => app.verify(c.citation, { offline: offline === true, rpcUrl: rpc_url ?? null, rpcUrls: rpc_urls ?? [], requireSources: require_sources ?? 1 }));
   });
-  return PROOF_TOOL_NAMES.filter((n) => (n !== "prove_vouchers" || vouchersOn) && (n !== "prove_claim_basis" || claimOn) && (n !== "claim_remark" || remarkOn));
+  return PROOF_TOOL_NAMES.filter((n) => (n !== "prove_vouchers" || vouchersOn) && (n !== "prove_claim_basis" || claimOn) && (n !== "claim_remark" || remarkOn) && (n !== "prove_window" || windowOn));
 }
 
 function clipLeaderboard(board, limit) {
