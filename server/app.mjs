@@ -33,7 +33,7 @@ import { parseReferralSettledEvents, sponsoredSessionsForWallet, SPONSORED_LIMIT
 import { createHeadReader, dataPathFor, DEFAULT_RPC_URL, DEFAULT_HEAD_CACHE_MS } from "../src/provenance.mjs";
 import { createRpc, citeAccounts, citeVouchers, verifyCitation, MAX_ADDRESSES as PROOF_MAX_ADDRESSES, MAX_RECEIPTS } from "../src/chain-proof.mjs";
 import { citeClaimBasis, verifyClaimBasis, publicHttpsUrl, CLAIM_BASIS_SCHEMA, MAX_CROSS_RPCS } from "../src/claim-basis.mjs";
-import { citeWindow, verifyWindow, WINDOW_SCHEMA, MAX_DENSE_BLOCKS } from "../src/window-proof.mjs";
+import { citeWindow, verifyWindow, WINDOW_SCHEMAS, MAX_DENSE_BLOCKS, MAX_EVENT_BLOCKS } from "../src/window-proof.mjs";
 import { buildClaimRemark } from "../src/claim-remark.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -82,8 +82,14 @@ export function defaultConfig(env = process.env) {
     // Other FLOP RPC nodes (public https, comma separated) that claim-basis proofs ask to confirm each cited block.
     crossRpcUrls: String(env.FLOP_CROSS_RPC_URLS ?? "").split(",").map((u) => u.trim()).filter(Boolean).map((u) => publicHttpsUrl(u)).filter((r) => r.ok).map((r) => r.url).slice(0, MAX_CROSS_RPCS),
     claimBasisMaxConcurrent: Number(env.CLAIM_BASIS_MAX_CONCURRENT ?? 2),
+    // Online verifications of events window proofs (window-proof@2) allowed at once.
+    eventsVerifyMaxConcurrent: Number(env.EVENTS_VERIFY_MAX_CONCURRENT ?? 2),
     // Window proofs (0.10.0): how many blocks one every_block proof may prove one by one (each is a read proof).
     windowMaxDenseBlocks: Math.min(Math.max(Number(env.WINDOW_MAX_DENSE_BLOCKS ?? MAX_DENSE_BLOCKS) || MAX_DENSE_BLOCKS, 2), MAX_DENSE_BLOCKS),
+    // Events mode (0.11.0): how many blocks one events window may cover (one System::Events read proof each, 2 to 55 KB).
+    windowMaxEventBlocks: Math.min(Math.max(Number(env.WINDOW_MAX_EVENT_BLOCKS ?? MAX_EVENT_BLOCKS) || MAX_EVENT_BLOCKS, 1), MAX_EVENT_BLOCKS),
+    // Events reads are large (Events values up to about 55 KB, metadata about 0.5 MB); they get a longer RPC timeout.
+    eventsRpcTimeoutMs: Number(env.EVENTS_RPC_TIMEOUT_MS ?? 60_000),
     // false: refuse caller-supplied RPC urls (rpc_url, rpc_urls, --rpc2) so a public instance never connects to hosts chosen by a caller.
     allowUserRpcUrls: env.ALLOW_USER_RPC_URLS !== "0",
     headCacheMs: Number(env.HEAD_CACHE_MS ?? DEFAULT_HEAD_CACHE_MS),
@@ -136,6 +142,7 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
   // Storage proofs (0.7.0). Always the finalized head; never cached, so each
   // citation is a fresh read pinned to one block.
   const chainRpc = createRpc({ rpcUrl: config.rpcUrl ?? DEFAULT_RPC_URL, fetchImpl, timeoutMs: Math.max(config.rpcTimeoutMs ?? 5_000, 10_000) });
+  const eventsRpc = createRpc({ rpcUrl: config.rpcUrl ?? DEFAULT_RPC_URL, fetchImpl, timeoutMs: Math.max(config.eventsRpcTimeoutMs ?? 60_000, 10_000) });
 
   /** Proven System::Account balances for up to 16 addresses, as one citation. Throws on bad input or RPC failure. */
   async function proveBalances(addressParam = "") {
@@ -166,13 +173,21 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
    * Never throws on a bad citation. Claim-basis citations are also checked against the configured cross-check
    * nodes (FLOP_CROSS_RPC_URLS) and any `rpcUrls` given; `requireSources` says how many distinct hosts must confirm.
    */
-  async function verify(citation, { offline = false, rpcUrl = null, rpcUrls = [], requireSources = 1 } = {}) {
+  let eventsVerifyInflight = 0;
+  async function verify(citation, { offline = false, rpcUrl = null, rpcUrls = [], requireSources = 1, metadata = [] } = {}) {
     if (rpcUrl && !offline) { const u = publicHttpsUrl(rpcUrl); if (!u.ok) throw new Error(`rpc url ${String(rpcUrl).slice(0, 80)}: ${u.error}`); if (config.allowUserRpcUrls === false) throw new Error(USER_RPC_REFUSED); }
     const rpc = offline ? null : rpcUrl ? createRpc({ rpcUrl, fetchImpl, timeoutMs: 10_000 }) : chainRpc;
-    if (citation?.schema === WINDOW_SCHEMA) {
+    if (WINDOW_SCHEMAS.includes(citation?.schema)) {
       const extra = offline ? [] : crossRpcsFrom(rpcUrls);
-      const rpcs = offline ? [] : [rpc, ...(rpcUrl ? [] : configCrossRpcs()), ...extra];
-      return verifyWindow(citation, { rpcs, offline, requireSources: Number.isInteger(requireSources) ? Math.min(Math.max(requireSources, 1), MAX_CROSS_RPCS + 1) : 1 });
+      const primary = !offline && !rpcUrl && citation.schema === WINDOW_SCHEMAS[1] ? eventsRpc : rpc;
+      const rpcs = offline ? [] : [primary, ...(rpcUrl ? [] : configCrossRpcs()), ...extra];
+      const opts = { rpcs, offline, metadata, requireSources: Number.isInteger(requireSources) ? Math.min(Math.max(requireSources, 1), MAX_CROSS_RPCS + 1) : 1 };
+      // An online events verify may read about 0.5 MB of runtime metadata per pin (cached per node and block hash),
+      // so at most `eventsVerifyMaxConcurrent` run at once; the hosted limiter already meters the /mcp requests.
+      if (offline || citation.schema !== WINDOW_SCHEMAS[1]) return verifyWindow(citation, opts);
+      if (eventsVerifyInflight >= Math.max(1, config.eventsVerifyMaxConcurrent ?? 2)) throw new Error("busy: too many events verifications in flight; retry shortly");
+      eventsVerifyInflight++;
+      try { return await verifyWindow(citation, opts); } finally { eventsVerifyInflight--; }
     }
     if (citation?.schema === CLAIM_BASIS_SCHEMA) {
       const extra = offline ? [] : crossRpcsFrom(rpcUrls);
@@ -221,8 +236,10 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
    * Ledger::Credits and Ledger::Instruments plus the account's voucher, hold, nonce and runtime entries at two
    * state roots (or every block with everyBlock), linked headers, and optional signed-extrinsic hints counted
    * against the nonce. Shares the claim-basis concurrency cap. Throws on bad input, a refusal or RPC failure.
+   * events (0.11.0): also a System::Events read proof at every block in (from, to], decoded with metadata pinned
+   * per spec version (at most windowMaxEventBlocks blocks; 16 on the hosted copy; default span 16).
    */
-  async function proveWindow(addressParam = "", { from = null, to = null, span = null, everyBlock = false, link = null, extrinsics = [], rpcUrls = [] } = {}) {
+  async function proveWindow(addressParam = "", { from = null, to = null, span = null, everyBlock = false, link = null, extrinsics = [], rpcUrls = [], events = false } = {}) {
     if (config.demo) throw new Error("demo mode: no chain read, so no proof");
     const { valid, invalid } = parseAddressList(addressParam, { max: 1 });
     if (invalid.length) throw new Error(`not a valid SS58 address: ${invalid[0].address} (${invalid[0].reason})`);
@@ -231,10 +248,13 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     const cross = [...configCrossRpcs(), ...crossRpcsFrom(rpcUrls)].slice(0, MAX_CROSS_RPCS);
     const cap = config.windowMaxDenseBlocks ?? MAX_DENSE_BLOCKS;
     if (everyBlock && span != null && Number(span) + 1 > cap) throw new Error(`every_block: at most ${cap} blocks on this server (span <= ${cap - 1})`);
+    const evCap = config.windowMaxEventBlocks ?? MAX_EVENT_BLOCKS;
+    if (events && span != null && Number(span) > evCap) throw new Error(`events: at most ${evCap} blocks on this server (span <= ${evCap})`);
+    if (events && from == null && span == null) span = Math.min(evCap, 16); // events default: a short window, not the 600-block claim-basis gap
     if (claimInflight >= Math.max(1, config.claimBasisMaxConcurrent ?? 2)) throw new Error("busy: too many claim-basis or window proofs in flight; retry shortly");
     claimInflight++;
     try {
-      const c = await citeWindow(valid[0], { rpc: chainRpc, crossRpcs: cross, now, from, to, span, everyBlock: !!everyBlock, link, extrinsics: hints, maxDense: cap });
+      const c = await citeWindow(valid[0], { rpc: events ? eventsRpc : chainRpc, crossRpcs: cross, now, from, to, span, everyBlock: !!everyBlock, link, extrinsics: hints, maxDense: cap, events: !!events, maxEvents: evCap });
       return c;
     } finally { claimInflight--; }
   }
@@ -1001,13 +1021,14 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
           return send(res, 200, await proveWindow(q.get("address") ?? "", {
             from: num("from"), to: num("to"), span: q.get("span") ? Number(q.get("span")) : null,
             everyBlock: q.get("every_block") === "1" || q.get("every_block") === "true",
+            events: q.get("events") === "1" || q.get("events") === "true",
             link: q.get("link") == null ? null : q.get("link") === "1" || q.get("link") === "true",
             extrinsics: q.get("extrinsics") ?? "",
             rpcUrls: q.get("rpc2") ?? "",
           }));
         } catch (e) {
           const m = String(e?.message ?? e);
-          return send(res, /^busy/.test(m) ? 503 : /SS58|address|span|from|to\b|window|every_block|link|hint|at most|rpc url|exactly one|caller-supplied|block number|above the finalized/.test(m) ? 400 : 502, { error: m, proof: null });
+          return send(res, /^busy/.test(m) ? 503 : /SS58|address|span|from|to\b|window|every_block|events|link|hint|at most|rpc url|exactly one|caller-supplied|block number|above the finalized/.test(m) ? 400 : 502, { error: m, proof: null });
         }
       }
       if (url.pathname === "/api/claim-remark") {

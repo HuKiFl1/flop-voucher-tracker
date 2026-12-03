@@ -121,5 +121,20 @@ test("docs describe window proofs (0.10.0): tool, route, range proofs, gap state
   for (const doc of [readme, agents]) for (const f of ["/api/prove-window", "window-proof@1", "every_block", "LastRuntimeUpgrade", "incomplete_proof", "WINDOW_MAX_DENSE_BLOCKS"]) assert.ok(doc.includes(f), f);
   assert.match(agents, /flop-voucher-tracker prove-window\b/);
   assert.match(changelog, /^## 0\.10\.0/m);
-  assert.equal(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version, "0.10.0");
+});
+
+test("docs describe events completeness (0.11.0): flag, schema, verdicts, metadata pin, caps, offline metadata and limits", () => {
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  const llms = readFileSync(new URL("../llms.txt", import.meta.url), "utf8");
+  const changelog = readFileSync(new URL("../CHANGELOG.md", import.meta.url), "utf8");
+  const hosting = readFileSync(new URL("../docs/hosting.md", import.meta.url), "utf8");
+  const render = readFileSync(new URL("../render.yaml", import.meta.url), "utf8");
+  for (const [name, doc] of [["README", readme], ["AGENTS", agents], ["SKILL", skill], ["llms", llms]]) {
+    for (const f of ["System::Events", "complete_empty", "incomplete_proof", "--events", "--metadata", "metadata_unavailable", "window-proof@2"]) assert.ok(doc.includes(f), `${name} mentions ${f}`);
+  }
+  for (const doc of [readme, agents]) for (const f of ["events=1", "Ledger.Issued", "Ledger.Credited", "EventCount", "WINDOW_MAX_EVENT_BLOCKS", "blake2_256", "reconcile", "Events completeness (0.11.0)", "state_getMetadata"]) assert.ok(doc.includes(f), f);
+  assert.match(agents, /prove-window <ss58> \[--from <n\|0x\.\.>\] \[--to <n\|0x\.\.>\] \[--span N\] \[--every-block\] \[--events\]/);
+  assert.ok(hosting.includes("WINDOW_MAX_EVENT_BLOCKS") && render.includes("WINDOW_MAX_EVENT_BLOCKS"));
+  assert.match(changelog, /^## 0\.11\.0/m);
+  assert.equal(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version, "0.11.0");
 });

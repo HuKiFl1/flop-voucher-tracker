@@ -41,10 +41,12 @@
 // exactly fails closed.
 //
 // Limits (stated, not hidden): state exists per block, so a credit created and
-// settled inside ONE block's execution is not visible in any state root (that
-// needs a System::Events proof per block; not in 0.10.0). Endpoint mode does not
-// rule out a balance that moved and came back between A and B; it says so.
-// Finality is the RPC node's answer, not a checked AlephBFT justification.
+// settled inside ONE block's execution is not visible in any state root. The
+// events mode (0.11.0, events-proof.mjs) closes that: a System::Events storage
+// proof at EVERY block in (A, B] plus the linked headers, decoded with metadata
+// pinned per spec version (schema window-proof@2). Endpoint mode without events
+// does not rule out a balance that moved and came back between A and B; it says
+// so. Finality is the RPC node's answer, not a checked AlephBFT justification.
 //
 // Read-only and keyless: public JSON-RPC reads only.
 import { Buffer } from "node:buffer";
@@ -62,8 +64,17 @@ import {
 } from "./voucher-proof.mjs";
 import { bodyBuffers, findExtrinsicsLayout, verifyExtrinsicInclusion } from "./ordered-trie.mjs";
 import { readClaimExtrinsic } from "./claim-remark.mjs";
+import {
+  EVENT_PROOF_KEYS, SYSTEM_EVENTS_KEY, SYSTEM_EVENT_COUNT_KEY, MAX_EVENT_BLOCKS, KNOWN_METADATA,
+  eventsProofAt, blockEvents, foldEvents,
+} from "./events-proof.mjs";
+import { parseMetadata, metadataHash } from "./scale-metadata.mjs";
 
 export const WINDOW_SCHEMA = "flop-voucher-tracker/window-proof@1";
+/** Window proofs that carry per-block System::Events proofs (0.11.0). @1 citations still verify unchanged. */
+export const WINDOW_EVENTS_SCHEMA = "flop-voucher-tracker/window-proof@2";
+export const WINDOW_SCHEMAS = Object.freeze([WINDOW_SCHEMA, WINDOW_EVENTS_SCHEMA]);
+export { MAX_EVENT_BLOCKS };
 export const DEFAULT_SPAN = 600;            // blocks; the claim-basis default spacing, so one window covers one sample gap
 export const MAX_LINKED_BLOCKS = 4096;      // headers carried for offline linkage (link=true)
 export const AUTO_LINK_BLOCKS = 128;        // windows up to this many blocks are linked by default
@@ -190,7 +201,7 @@ export function extrinsicSigner(buf) {
  * snapshots:  from snapshotAt
  * extrinsics: [{ number, hash, index, claim: remark|null }]  (inclusion + signer already checked)
  */
-export function foldWindow({ snapshots, headers, extrinsics = [] }) {
+export function foldWindow({ snapshots, headers, extrinsics = [], events = null }) {
   // Blocks: one hash per height across everything.
   const byHeight = new Map();
   const see = (n, h) => {
@@ -201,6 +212,7 @@ export function foldWindow({ snapshots, headers, extrinsics = [] }) {
   for (const x of headers) see(x.number, x.hash);
   for (const s of snapshots) see(s.number, s.hash);
   for (const e of extrinsics) see(e.number, e.hash);
+  if (events) for (const b of events.blocks) see(b.number, b.hash);
 
   const snaps = [...new Map(snapshots.map((s) => [s.number, s])).values()].sort((a, b) => a.number - b.number);
   if (snaps.length < 2) throw new WindowError("a window needs proven state at two different heights", "two_roots");
@@ -270,6 +282,14 @@ export function foldWindow({ snapshots, headers, extrinsics = [] }) {
     : exs.length === delta ? { count: delta, proven: exs.length, complete: true, state: "all_accounted" }
     : { count: delta, proven: exs.length, complete: false, state: "unaccounted" };
 
+  // Events (0.11.0): every block's System::Events, decoded with pinned metadata.
+  let ev = null;
+  if (events) {
+    try { ev = foldEvents({ blocks: events.blocks, linked, A, B, pins: events.pins ?? [] }); }
+    catch (e) { throw new WindowError(e.message, e.check ?? "events"); }
+  }
+  if (ev) return finishEvents({ A, B, snaps, every, linked, findings, signed, delta, exs, reset, voucherTouched, claimRemarks, ev });
+
   const open = [];
   if (!every) open.push("transients: only the proven blocks are covered; a credit or balance change that came and went between them is not ruled out (use every_block)");
   if (!signed.complete) open.push(reset ? "remarks: the account nonce went down (reaped and recreated), so signed extrinsics in the window cannot be counted" : `remarks: ${delta - exs.length} signed extrinsic(s) from the account in the window are not in the proof; any of them could be a FLOPCLAIM remark`);
@@ -297,6 +317,53 @@ export function foldWindow({ snapshots, headers, extrinsics = [] }) {
       network_pending_credits: { from: A.credits_total, to: B.credits_total, max: Math.max(...snaps.map((s) => s.credits_total)) },
     },
     signed_extrinsics: { nonce_from: A.account.nonce, nonce_to: B.account.nonce, ...signed, claim_remarks: claimRemarks },
+    findings,
+    open,
+  };
+}
+
+/** The window result when per-block events are present (schema @2). */
+function finishEvents({ A, B, snaps, every, linked, findings, signed, delta, exs, reset, voucherTouched, claimRemarks, ev }) {
+  const open = [];
+  if (ev.missing.length) {
+    const names = ev.missing.slice(0, 8).map((m) => `#${m.block}`).join(", ");
+    open.push(`events: ${ev.missing.length} block(s) have no verified, decodable System::Events proof (${names}${ev.missing.length > 8 ? ", ..." : ""}); nothing is claimed about them`);
+    if (!every) open.push("transients: only the proven blocks are covered; a credit or balance change that came and went between them is not ruled out (use every_block)");
+  }
+  if (!linked) open.push("events: the headers are not linked, so a skipped block cannot be ruled out");
+  if (ev.unreconciled_legs.length) open.push(`events: the voucher balance moved by a different amount than the events add up to (${ev.unreconciled_legs.join(", ")}); a state change without a matching event`);
+  if (!signed.complete) open.push(reset ? "remarks: the account nonce went down (reaped and recreated), so signed extrinsics in the window cannot be counted" : `remarks: ${delta - exs.length} signed extrinsic(s) from the account in the window are not in the proof; any of them could be a FLOPCLAIM remark (plain system.remark emits no event)`);
+  if (ev.ledger_hold_events_unattributed > 0) open.push(`events: ${ev.ledger_hold_events_unattributed} Ledger hold event(s) (Reserved/Increased/Exited) are keyed by hold id only; they count for this account only through Holder events naming it`);
+  open.push("events: what the runtime emits; a storage write with no event is caught only by the balance reconciliation at the window ends");
+  open.push("events: decoded with node-supplied runtime metadata pinned by blake2_256 to the proven spec version; the runtime code itself is not proven");
+  open.push("finality: taken from the RPC node(s), not a checked AlephBFT justification");
+
+  const evTouched = ev.findings.length > 0;
+  const gap = voucherTouched || claimRemarks > 0 || evTouched ? "not_empty"
+    : ev.verdict === "complete_empty" && signed.complete ? "empty"
+    : ev.verdict === "complete_empty" ? "empty_of_voucher_events"
+    : "empty_at_proven_blocks_only"; // events were asked for: without full event coverage nothing is "empty"
+  return {
+    from: { number: A.number, hash: A.hash, state_root: A.state_root },
+    to: { number: B.number, hash: B.hash, state_root: B.state_root },
+    span_blocks: B.number - A.number,
+    coverage: ev.complete ? "every_block_events" : every ? "every_block" : "proven_blocks",
+    proven_blocks: snaps.length,
+    linked,
+    runtime: A.runtime,
+    instruments: Object.fromEntries(Object.entries(A.legs).map(([l, v]) => [l, v.instrument])),
+    gap,
+    vouchers: {
+      state: voucherTouched || evTouched ? "changed" : ev.complete ? "unchanged_every_block_events" : every ? "unchanged_every_block" : "unchanged_at_proven_blocks",
+      legs: Object.fromEntries(Object.keys(A.legs).map((l) => [l, {
+        from_units: A.legs[l].balance, to_units: B.legs[l].balance, from_vouchers: formatVouchers(A.legs[l].balance), to_vouchers: formatVouchers(B.legs[l].balance),
+        on_hold_from_units: A.legs[l].on_hold, on_hold_to_units: B.legs[l].on_hold,
+      }])),
+      pending_credits_seen: findings.filter((f) => f.kind === "pending_credit").length,
+      network_pending_credits: { from: A.credits_total, to: B.credits_total, max: Math.max(...snaps.map((s) => s.credits_total)) },
+    },
+    signed_extrinsics: { nonce_from: A.account.nonce, nonce_to: B.account.nonce, ...signed, claim_remarks: claimRemarks },
+    events: ev,
     findings,
     open,
   };
@@ -337,11 +404,13 @@ async function inBatches(rpc, calls, size) {
 export async function citeWindow(address, {
   rpc = createRpc(), crossRpcs = [], now = () => Date.now(), from = null, to = null, span = null, everyBlock = false,
   link = null, extrinsics = [], batchSize = 8, maxDense = MAX_DENSE_BLOCKS,
+  events = false, maxEvents = MAX_EVENT_BLOCKS, eventsBatch = 4, retries = 2,
 } = {}) {
   const addr = String(address ?? "").trim();
   const d = decodeSs58(addr);
   if (!d.ok) throw new Error(`not a valid SS58 address (${d.reason})`);
   const accountId = "0x" + d.publicKey;
+  if (events) rpc = retryingRpc(rpc, retries); // events windows make many slow reads; retry transient failures
   const hints = [...new Map((extrinsics ?? []).map(parseHint).map((h) => [`${h.block}:${h.index}`, h])).values()];
   if (hints.length > MAX_EXTRINSIC_HINTS) throw new Error(`at most ${MAX_EXTRINSIC_HINTS} extrinsic hints`);
   const others = [...new Map(crossRpcs.filter((r) => r && hostOf(r.rpcUrl) !== hostOf(rpc.rpcUrl)).map((r) => [hostOf(r.rpcUrl), r])).values()].slice(0, MAX_CROSS_RPCS);
@@ -373,7 +442,10 @@ export async function citeWindow(address, {
   if (width - 1 > MAX_SPAN) throw new Error(`the window spans more than ${MAX_SPAN} blocks`);
   const dense = Math.min(MAX_DENSE_BLOCKS, Number(maxDense) || MAX_DENSE_BLOCKS);
   if (everyBlock && width > dense) throw new Error(`every_block proves each block one by one; at most ${dense} blocks (this window has ${width})`);
-  const doLink = everyBlock || (link ?? width <= AUTO_LINK_BLOCKS);
+  const evCap = Math.min(MAX_EVENT_BLOCKS, Number(maxEvents) || MAX_EVENT_BLOCKS);
+  if (events && width - 1 > evCap) throw new Error(`events mode proves System::Events at each block in (from, to]; at most ${evCap} blocks (this window has ${width - 1})`);
+  if (events && link === false) throw new Error("events mode needs linked headers (link=false is not allowed with events)");
+  const doLink = everyBlock || !!events || (link ?? width <= AUTO_LINK_BLOCKS);
   if (doLink && width > MAX_LINKED_BLOCKS) throw new Error(`linking carries every header; at most ${MAX_LINKED_BLOCKS} blocks (use link=false for a wider endpoint-only window)`);
 
   // Headers.
@@ -449,7 +521,13 @@ export async function citeWindow(address, {
     const read = readClaimExtrinsic(Buffer.from(p.extrinsic.slice(2), "hex"));
     return { number: byHash.get(p.block_hash).number, hash: p.block_hash, index: p.index, claim: read.ok ? read.remark : null };
   });
-  const result = foldWindow({ snapshots, headers: allHeaders, extrinsics: exFold }); // throws on contradictions
+  // Events (0.11.0): a System::Events read proof at every block in (A, B].
+  let evCite = null, evFold = null;
+  if (events) {
+    const r = await citeEvents({ rpc, others, headers, A: snapshots[0], retries, batch: eventsBatch, accountId });
+    evCite = r.cite; evFold = r.fold;
+  }
+  const result = foldWindow({ snapshots, headers: allHeaders, extrinsics: exFold, events: evFold }); // throws on contradictions
 
   // Genesis and runtime label; cross-check the ends (and unlinked extrinsic blocks) on other nodes.
   const [genesis, rv] = await rpc.batch([["chain_getBlockHash", [0]], ["state_getRuntimeVersion", [bHash]]]);
@@ -467,27 +545,151 @@ export async function citeWindow(address, {
   }
 
   return {
-    schema: WINDOW_SCHEMA,
-    claim: `Window proof for ${addr}: blocks #${result.from.number}..#${result.to.number} (${result.coverage}, ${result.proven_blocks} proven state roots${result.linked ? ", headers linked" : ""}); gap ${result.gap}.`,
+    schema: events ? WINDOW_EVENTS_SCHEMA : WINDOW_SCHEMA,
+    claim: `Window proof for ${addr}: blocks #${result.from.number}..#${result.to.number} (${result.coverage}, ${result.proven_blocks} proven state roots${result.linked ? ", headers linked" : ""}${result.events ? `, System::Events at ${result.events.blocks_proven} of ${result.events.blocks_in_window} blocks: ${result.events.verdict}` : ""}); gap ${result.gap}.`,
     chain: { genesis_hash: g, spec_name: rv?.specName ?? null, spec_version: rv?.specVersion ?? null, state_version: rv?.stateVersion ?? null },
     finality: { ...FINALITY },
     account: { address: addr, account_id: accountId },
-    window: { requested: { from: fromRef, to: toRef === finHash ? "finalized" : toRef, every_block: !!everyBlock, link: doLink } },
+    window: { requested: { from: fromRef, to: toRef === finHash ? "finalized" : toRef, every_block: !!everyBlock, link: doLink, ...(events ? { events: true } : {}) } },
     ranges: Object.fromEntries(Object.entries(WINDOW_RANGES).map(([k, v]) => [k, { storage: v.storage, prefix: v.prefix }])),
     headers: allHeaders.map(({ hash, ...b }) => ({ hash, ...b })),
     anchors,
     extrinsics: proven,
     extrinsic_hints_rejected: rejected,
+    ...(evCite ? { events: evCite } : {}),
     result,
     sources,
     read_at: new Date(now()).toISOString(),
   };
 }
 
+/* -------------------------------- events --------------------------------- */
+const MD_CACHE = new Map(); // metadata hash -> parsed metadata (a few entries; metadata is about 0.5 MB)
+/** Forgets parsed metadata (content-addressed by blake2_256, so the cache never changes an answer; tests use this). */
+export function clearMetadataCache() { MD_CACHE.clear(); AT_CACHE.clear(); }
+/** Parsed metadata already loaded in this process, by its blake2_256 (or null). */
+export const cachedMetadata = (hash) => MD_CACHE.get(hash) ?? null;
+function cacheMetadata(md) {
+  MD_CACHE.set(md.hash, md);
+  while (MD_CACHE.size > 4) MD_CACHE.delete(MD_CACHE.keys().next().value);
+  return md;
+}
+/** Parses metadata from a Buffer, 0x hex, or a JSON-RPC reply ({ result: "0x..." }). */
+export function loadMetadata(x) {
+  if (x && typeof x === "object" && !Buffer.isBuffer(x) && !(x instanceof Uint8Array) && typeof x.result === "string") x = x.result;
+  if (typeof x === "string") { const t = x.trim(); if (t.startsWith("{")) return loadMetadata(JSON.parse(t)); x = t; }
+  const h = metadataHash(x);
+  return MD_CACHE.get(h) ?? cacheMetadata(parseMetadata(x));
+}
+
+const AT_CACHE = new Map(); // "<rpc url>|<block hash>" -> { hash, spec_name, spec_version } (a finalized block's runtime never changes)
+async function fetchMetadataAt(rpc, atHash) {
+  const key = `${rpc.rpcUrl ?? ""}|${atHash}`;
+  const hit = AT_CACHE.get(key);
+  if (hit && MD_CACHE.has(hit.hash)) return { md: MD_CACHE.get(hit.hash), spec_name: hit.spec_name, spec_version: hit.spec_version };
+  const [hex, rv] = await rpc.batch([["state_getMetadata", [atHash]], ["state_getRuntimeVersion", [atHash]]]);
+  const md = loadMetadata(String(hex));
+  const out = { md, spec_name: rv?.specName ?? null, spec_version: rv?.specVersion ?? null };
+  AT_CACHE.set(key, { hash: md.hash, spec_name: out.spec_name, spec_version: out.spec_version });
+  while (AT_CACHE.size > 64) AT_CACHE.delete(AT_CACHE.keys().next().value);
+  return out;
+}
+
+const isTransient = (e) => !!e?.transient || e?.name === "TypeError" || /fetch failed|ETIMEDOUT|ECONNRESET|socket hang up|RPC timeout|HTTP 5\d\d|HTTP 429/i.test(String(e?.message ?? ""));
+/** Same rpc, with transient failures (timeouts, resets, 429/5xx) retried. JSON-RPC errors are not retried. */
+export function retryingRpc(rpc, retries = 2) {
+  if (rpc?.retrying) return rpc;
+  const again = async (fn) => {
+    let last;
+    for (let i = 0; i <= retries; i++) { try { return await fn(); } catch (e) { last = e; if (!isTransient(e)) break; } }
+    throw last;
+  };
+  return { ...rpc, retrying: true, call: (m, p) => again(() => rpc.call(m, p)), batch: (calls) => again(() => rpc.batch(calls)) };
+}
+
+async function withRetries(fn, retries) {
+  let last;
+  for (let i = 0; i <= retries; i++) { try { return await fn(); } catch (e) { last = e; if (e?.rpcError && !/timeout|busy|too many/i.test(e.message)) break; } }
+  throw last;
+}
+
+/**
+ * Fetches and checks a System::Events read proof for every block in (A, B]
+ * (headers already linked), pins the metadata for each spec version seen (read
+ * at the parent of the first block with that version, whose runtime executed
+ * it), and decodes. A block whose proof the node will not give or that does not
+ * verify is reported in `failed` and left out, so the fold names it missing.
+ */
+async function citeEvents({ rpc, others, headers, A, retries, batch, accountId }) {
+  const inWin = headers.filter((h) => h.number > A.number);
+  const raws = [], proofs = [], failed = [];
+  const size = Math.max(1, Math.min(16, Number(batch) || 4));
+  for (let i = 0; i < inWin.length; i += size) {
+    const group = inWin.slice(i, i + size);
+    let replies = null;
+    try { replies = await withRetries(() => rpc.batch(group.map((h) => ["state_getReadProof", [EVENT_PROOF_KEYS, h.hash]])), retries); }
+    catch { replies = null; }
+    for (const [j, h] of group.entries()) {
+      let rep = replies?.[j];
+      try {
+        if (!rep) rep = await withRetries(() => rpc.call("state_getReadProof", [EVENT_PROOF_KEYS, h.hash]), retries);
+        if (String(rep?.at ?? h.hash).toLowerCase() !== h.hash) throw new Error("state_getReadProof answered for a different block");
+        const proof = [...new Set((rep?.proof ?? []).map((p) => String(p).toLowerCase()))].sort();
+        raws.push(eventsProofAt(h, proof));
+        proofs.push({ block_hash: h.hash, proof });
+      } catch (e) { failed.push({ block: h.number, reason: String(e?.message ?? e).slice(0, 200) }); }
+    }
+  }
+  // Pin metadata per spec version.
+  const byNum = new Map(headers.map((h) => [h.number, h]));
+  const pins = [], mdBySpec = new Map();
+  const specs = new Map();
+  for (const r of [...raws].sort((a, b) => a.number - b.number)) {
+    if (!r.runtime) continue;
+    const k = `${r.runtime.spec_name}/${r.runtime.spec_version}`;
+    if (!specs.has(k)) specs.set(k, r);
+  }
+  for (const [k, r] of specs) {
+    const parent = byNum.get(r.number - 1);
+    if (!parent) continue;
+    try {
+      const m = await withRetries(() => fetchMetadataAt(rpc, parent.hash), retries);
+      if (`${m.spec_name}/${m.spec_version}` !== k) { failed.push({ block: r.number, reason: `the node's runtime at #${parent.number} is ${m.spec_name}/${m.spec_version}, not ${k}` }); continue; }
+      for (const other of others) {
+        let om = null;
+        try { om = await fetchMetadataAt(other, parent.hash); } catch { om = null; }
+        if (om && om.md.hash !== m.md.hash) throw new Error(`${hostOf(other.rpcUrl)} serves different metadata for ${k} at #${parent.number}; refusing to cite it`);
+      }
+      pins.push({ spec_name: r.runtime.spec_name, spec_version: r.runtime.spec_version, hash: m.md.hash, at: parent.hash, known_release_pin: KNOWN_METADATA[k] === m.md.hash });
+      mdBySpec.set(k, m.md);
+    } catch (e) {
+      if (/refusing/.test(String(e?.message))) throw e;
+      failed.push({ block: r.number, reason: `metadata for ${k}: ${String(e?.message ?? e).slice(0, 160)}` });
+    }
+  }
+  const instruments = Object.fromEntries(Object.entries(A.legs).map(([l, v]) => [v.instrument, l]));
+  const blocks = raws.map((r) => blockEvents(r, mdBySpec, accountId, instruments));
+  return {
+    cite: {
+      keys: { events: SYSTEM_EVENTS_KEY, event_count: SYSTEM_EVENT_COUNT_KEY, last_runtime_upgrade: SYSTEM_LAST_RUNTIME_UPGRADE_KEY },
+      metadata: pins,
+      proofs: proofs.sort((a, b) => (a.block_hash < b.block_hash ? -1 : 1)),
+      failed: failed.sort((a, b) => a.block - b.block),
+    },
+    fold: { blocks, pins },
+  };
+}
+
 /* ------------------------------- verifying ------------------------------- */
 function shapeError(c) {
   if (!c || typeof c !== "object") return "citation is not an object";
-  if (c.schema !== WINDOW_SCHEMA) return `schema must be ${WINDOW_SCHEMA}`;
+  if (!WINDOW_SCHEMAS.includes(c.schema)) return `schema must be ${WINDOW_SCHEMAS.join(" or ")}`;
+  if (c.schema === WINDOW_EVENTS_SCHEMA) {
+    const e = c.events;
+    if (!e || typeof e !== "object" || !Array.isArray(e.proofs) || !Array.isArray(e.metadata)) return "an events window proof needs events.proofs and events.metadata arrays";
+    if (e.proofs.length > MAX_EVENT_BLOCKS) return `events.proofs holds at most ${MAX_EVENT_BLOCKS} blocks`;
+    if (e.metadata.length > 4) return "events.metadata pins at most 4 runtime versions";
+  } else if (c.events !== undefined) return "events are only allowed in an events window proof (window-proof@2)";
   if (!c.chain || !HASH_RE.test(String(c.chain.genesis_hash))) return "chain.genesis_hash must be a lowercase 0x hash";
   if (c.finality?.head !== "finalized") return "only finalized-head citations are accepted";
   const d = decodeSs58(String(c.account?.address ?? ""));
@@ -509,9 +711,13 @@ function shapeError(c) {
  * (enough when the headers link A..B, since a finalized block's ancestors are
  * finalized) or every cited block otherwise.
  *
- * verdict: "valid" | "invalid" (terminal) | "proof_valid_finality_unchecked" | "not_finalized_on_node" (retry).
+ * Events citations (window-proof@2) also re-check every System::Events proof,
+ * resolve each pinned metadata (from the node at the pinned block, or from
+ * `metadata` when offline; the blake2_256 must match the pin) and re-decode.
+ *
+ * verdict: "valid" | "invalid" (terminal) | "proof_valid_finality_unchecked" | "not_finalized_on_node" | "metadata_unavailable" (retry).
  */
-export async function verifyWindow(c, { rpcs = [], offline = false, requireSources = 1 } = {}) {
+export async function verifyWindow(c, { rpcs = [], offline = false, requireSources = 1, metadata = [] } = {}) {
   const checks = [];
   const extra = {};
   const check = (name, ok, detail = null) => { checks.push({ name, ok: !!ok, ...(detail ? { detail } : {}) }); return !!ok; };
@@ -553,6 +759,61 @@ export async function verifyWindow(c, { rpcs = [], offline = false, requireSourc
   }
   check("anchors: range and point proofs", true, `${snapshots.length} state root(s): Ledger::Credits and Ledger::Instruments proven complete, account entries proven`);
 
+  // 2b. Events (window-proof@2): one System::Events proof per block, metadata pinned per spec version.
+  let evFold = null;
+  if (c.schema === WINDOW_EVENTS_SCHEMA) {
+    const sorted = [...snapshots].sort((a, b) => a.number - b.number);
+    const sA = sorted[0], sB = sorted[sorted.length - 1];
+    const raws = [];
+    for (const [i, p] of c.events.proofs.entries()) {
+      const h = byHash.get(String(p?.block_hash ?? "").toLowerCase());
+      if (!check(`events[${i}]: header`, !!h, h ? null : "events proof names a block with no header in the proof")) return done("invalid");
+      if (!check(`events[${i}]: window`, h.number > sA.number && h.number <= sB.number, `#${h.number} is outside (#${sA.number}, #${sB.number}]`)) return done("invalid");
+      try { raws.push(eventsProofAt(h, p.proof)); }
+      catch (e) { check(`events[${i}]: proof`, false, `#${h.number}: ${e.code ? `${e.code}: ` : ""}${e.message}`); return done("invalid"); }
+    }
+    check("events: storage proofs", true, `${raws.length} block(s): System::Events, EventCount and LastRuntimeUpgrade proven against each state_root`);
+    // One runtime per window (checked here, before any metadata is fetched).
+    const used = new Set(raws.filter((r) => r.runtime).map((r) => `${r.runtime.spec_name}/${r.runtime.spec_version}`));
+    if (!check("events: one runtime", used.size <= 1, `blocks in the window ran ${[...used].join(", ")}; a runtime change inside a window fails closed`)) return done("invalid");
+    // Pins: shape, one per runtime a proven block ran, each anchored at a cited header in [from, to).
+    const pins = [];
+    const seen = new Set();
+    for (const [i, pin] of c.events.metadata.entries()) {
+      const k = `${pin?.spec_name}/${pin?.spec_version}`;
+      const at = byHash.get(String(pin?.at));
+      const ok = pin && typeof pin.spec_name === "string" && Number.isSafeInteger(pin.spec_version) && HASH_RE.test(String(pin.hash)) && !!at && at.number >= sA.number && at.number < sB.number && used.has(k) && !seen.has(k);
+      if (!check(`metadata[${i}]: pin`, ok, ok ? null : "malformed, duplicate or unused metadata pin, or its block is not a cited header in [from, to)")) return done("invalid");
+      seen.add(k); pins.push(pin);
+    }
+    const mdBySpec = new Map();
+    const given = [];
+    for (const m of [].concat(metadata ?? [])) { try { given.push(loadMetadata(m)); } catch { /* not metadata; ignored */ } }
+    const node = offline ? null : rpcs.find(Boolean) ?? null;
+    for (const pin of pins) {
+      const k = `${pin.spec_name}/${pin.spec_version}`;
+      const known = KNOWN_METADATA[k] === pin.hash;
+      if (node) {
+        let m;
+        try { m = await fetchMetadataAt(node, pin.at); }
+        catch (e) { check(`metadata ${k}`, false, `could not read metadata from ${hostOf(node.rpcUrl)}: ${String(e?.message ?? e).slice(0, 120)}`); return done("metadata_unavailable"); }
+        if (m.md.hash !== pin.hash || `${m.spec_name}/${m.spec_version}` !== k) {
+          check(`metadata ${k}`, false, `${hostOf(node.rpcUrl)} has ${m.spec_name}/${m.spec_version} with metadata ${m.md.hash} at #${byHash.get(pin.at).number}, not the pinned ${pin.hash}`);
+          return done("invalid");
+        }
+        check(`metadata ${k}`, true, `node metadata at #${byHash.get(pin.at).number} hashes to the pin${known ? " (also the release pin)" : ""}`);
+        mdBySpec.set(k, m.md);
+      } else {
+        const m = given.find((x) => x.hash === pin.hash) ?? MD_CACHE.get(pin.hash) ?? null;
+        if (!m) { check(`metadata ${k}`, false, `no metadata hashing to ${pin.hash} was supplied (pass the runtime metadata, or verify online)`); return done("metadata_unavailable"); }
+        check(`metadata ${k}`, true, `metadata supplied (or already loaded) hashes to the pin; not checked against a node${known ? " (matches the release pin)" : ""}`);
+        mdBySpec.set(k, m);
+      }
+    }
+    const instruments = Object.fromEntries(Object.entries(sA.legs).map(([l, v]) => [v.instrument, l]));
+    evFold = { blocks: raws.map((r) => blockEvents(r, mdBySpec, accountId, instruments)), pins };
+  }
+
   // 3. Extrinsics.
   const exFold = [];
   for (const [i, e] of (c.extrinsics ?? []).entries()) {
@@ -571,7 +832,7 @@ export async function verifyWindow(c, { rpcs = [], offline = false, requireSourc
 
   // 4. Fold and compare.
   let result;
-  try { result = foldWindow({ snapshots, headers: headers.map((h) => ({ number: h.number, hash: h.hash, parent_hash: h.parent_hash })), extrinsics: exFold }); }
+  try { result = foldWindow({ snapshots, headers: headers.map((h) => ({ number: h.number, hash: h.hash, parent_hash: h.parent_hash })), extrinsics: exFold, events: evFold }); }
   catch (e) { check(`window: ${e.check ?? "fold"}`, false, e.message); return done("invalid"); }
   const same = sameJson(result, c.result);
   if (!check("window: recomputed", same, same ? `#${result.from.number}..#${result.to.number} ${result.coverage}; gap ${result.gap}` : "the result does not match what the proofs add up to")) return done("invalid");

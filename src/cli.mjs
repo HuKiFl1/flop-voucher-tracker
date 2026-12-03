@@ -14,14 +14,16 @@
 //   at the finalized block (a voucher citation); optional pending receipts by Ledger::Credits id.
 // flop-voucher-tracker prove-claim-basis <ss58> [--samples K] [--spacing M] [--remark block:index ...] [--rpc2 <https url>]
 //   — claim basis: K finalized voucher samples (window minimum), optional proven FLOPCLAIM remarks (bind / pledge).
-// flop-voucher-tracker prove-window <ss58> [--from N|0x..] [--to N|0x..] [--span N] [--every-block] [--link|--no-link] [--extrinsic block:index ...] [--rpc2 <https url>]
-//   — window proof: proven absence across blocks (from, to] (Merkle range proofs at two or every state root, linked headers, nonce accounting).
+// flop-voucher-tracker prove-window <ss58> [--from N|0x..] [--to N|0x..] [--span N] [--every-block] [--events] [--link|--no-link] [--extrinsic block:index ...] [--rpc2 <https url>]
+//   — window proof: proven absence across blocks (from, to] (Merkle range proofs at two or every state root, linked headers, nonce accounting;
+//     --events adds a System::Events storage proof at every block, decoded with metadata pinned per spec version).
 // flop-voucher-tracker claim-remark --action bind|pledge --evm 0x.. --evm-chain-id N --nonce N [--contract 0x..] [--note 0x..]
 //   — build a FLOPCLAIM remark payload to submit yourself from your own wallet (no network, never signs).
 // flop-voucher-tracker verify      <file|->     — check a citation: header hash + trie proof, then finality over RPC.
 //   --offline skips the RPC; --rpc <https url> checks finality against another node.
 //   Claim-basis and window citations also take --rpc2 <https url> (extra node) and --require-sources N (distinct nodes that must confirm).
-//   Exit codes: 0 valid, 1 invalid, 3 proof valid but finality unchecked / not yet finalized on that node.
+//   Events window citations offline need --metadata <file> (raw, 0x hex, a state_getMetadata JSON reply, or .gz of any) hashing to the pin.
+//   Exit codes: 0 valid, 1 invalid, 3 proof valid but finality unchecked / not yet finalized on that node / metadata unavailable.
 // flop-voucher-tracker mcp [--serve]             — stdio MCP server (read-only, keyless).
 // Read-only and keyless: never opens a session or spends FLOP.
 import { createApp, defaultConfig } from "../server/app.mjs";
@@ -44,9 +46,9 @@ const usage = () => {
     "  flop-voucher-tracker prove <ss58>[,<ss58>...]",
     "  flop-voucher-tracker prove-vouchers <ss58> [--receipts <0xid,0xid...>]",
     "  flop-voucher-tracker prove-claim-basis <ss58> [--samples K] [--spacing M] [--remark <block:index>]... [--rpc2 <https url>]",
-    "  flop-voucher-tracker prove-window <ss58> [--from <n|0x..>] [--to <n|0x..>] [--span N] [--every-block] [--link|--no-link] [--extrinsic <block:index>]... [--rpc2 <https url>]",
+    "  flop-voucher-tracker prove-window <ss58> [--from <n|0x..>] [--to <n|0x..>] [--span N] [--every-block] [--events] [--link|--no-link] [--extrinsic <block:index>]... [--rpc2 <https url>]",
     "  flop-voucher-tracker claim-remark --action bind|pledge --evm <0x..> --evm-chain-id <n> --nonce <n> [--contract <0x..>] [--note <0x..>]",
-    "  flop-voucher-tracker verify <citation.json|-> [--offline] [--rpc <https url>] [--rpc2 <https url>] [--require-sources <n>]",
+    "  flop-voucher-tracker verify <citation.json|-> [--offline] [--metadata <file>] [--rpc <https url>] [--rpc2 <https url>] [--require-sources <n>]",
     "  flop-voucher-tracker mcp [--serve]",
     "",
     "  --others  treat the addresses as not yours (skip the self-pay check between them)",
@@ -56,7 +58,7 @@ const usage = () => {
     "  prove     storage proof of System::Account at the FINALIZED head (AlephBFT, reorg depth 0)",
     "  prove-vouchers  storage proof of the account's voucher balance under every Ledger instrument (instrument set proven complete)",
     "  prove-claim-basis  K voucher samples at K finalized blocks (sizing = window minimum) plus optional proven FLOPCLAIM remarks; read-only",
-    "  prove-window  proven absence across a block window: range proofs of Ledger::Credits at two (or every) finalized state roots, linked headers, nonce-counted signed extrinsics; read-only",
+    "  prove-window  proven absence across a block window: range proofs of Ledger::Credits at two (or every) finalized state roots, linked headers, nonce-counted signed extrinsics; --events adds System::Events proofs at every block (credits that land and settle between samples); read-only",
     "  claim-remark  builds a FLOPCLAIM payload for you to submit yourself; no network, never signs",
     "  verify    exit 0 valid, 1 invalid, 3 proof valid but finality unchecked or not finalized on that node",
     "  mcp       stdio MCP server (read-only). Prints help on a terminal; pass --serve to force stdio.",
@@ -80,7 +82,7 @@ if (cmd === "mcp") {
     return i >= 0 ? args[i + 1] : null;
   }
   // Flags that take a value; their values are never read as addresses.
-  const VALUE_FLAGS = new Set(["--model", "--origin", "--newcomer", "--rpc", "--rpc2", "--receipts", "--samples", "--spacing", "--remark", "--require-sources", "--action", "--evm", "--evm-chain-id", "--nonce", "--contract", "--note", "--genesis", "--from", "--to", "--span", "--extrinsic"]);
+  const VALUE_FLAGS = new Set(["--model", "--origin", "--newcomer", "--rpc", "--rpc2", "--receipts", "--samples", "--spacing", "--remark", "--require-sources", "--action", "--evm", "--evm-chain-id", "--nonce", "--contract", "--note", "--genesis", "--from", "--to", "--span", "--extrinsic", "--metadata"]);
   const multi = (name) => args.flatMap((a, i) => (a === name && args[i + 1] != null ? String(args[i + 1]).split(",") : [])).filter(Boolean);
   const positional = args.filter((a, i) => !a.startsWith("--") && !VALUE_FLAGS.has(args[i - 1]));
   const addresses = positional.join(",");
@@ -120,14 +122,14 @@ if (cmd === "mcp") {
     const ref = (name) => { const v = flag(name); if (v == null) return null; if (/^0x[0-9a-fA-F]{64}$/.test(v)) return v.toLowerCase(); if (/^\d+$/.test(v)) return Number(v); console.log(JSON.stringify({ error: `${name} must be a block number or 0x block hash` })); process.exit(2); };
     try {
       const citation = await app.proveWindow(addresses, {
-        from: ref("--from"), to: ref("--to"), span: intFlag("--span") ?? null, everyBlock: args.includes("--every-block"),
+        from: ref("--from"), to: ref("--to"), span: intFlag("--span") ?? null, everyBlock: args.includes("--every-block"), events: args.includes("--events"),
         link: args.includes("--link") ? true : args.includes("--no-link") ? false : null,
         extrinsics: multi("--extrinsic"), rpcUrls: multi("--rpc2"),
       });
       console.log(JSON.stringify(citation, null, 2));
     } catch (e) {
       console.log(JSON.stringify({ error: String(e?.message ?? e), proof: null }, null, 2));
-      process.exit(/SS58|address|span|window|every_block|link|hint|at most|rpc url|exactly one|block number|above the finalized/.test(String(e?.message)) ? 2 : 1);
+      process.exit(/SS58|address|span|window|every_block|events|link|hint|at most|rpc url|exactly one|block number|above the finalized/.test(String(e?.message)) ? 2 : 1);
     }
   } else if (sub === "claim-remark") {
     const app = createApp({ ...base, pollMs: 0 });
@@ -151,7 +153,17 @@ if (cmd === "mcp") {
     for (const r of rpcUrls) { const u = publicHttpsUrl(r); if (!u.ok) { console.log(JSON.stringify({ error: `--rpc2 ${u.error}` })); process.exit(2); } }
     const requireSources = intFlag("--require-sources") ?? 1;
     const app = createApp({ ...base, pollMs: 0 });
-    const out = await app.verify(citation, { offline: args.includes("--offline"), rpcUrl, rpcUrls, requireSources });
+    const mdFile = flag("--metadata");
+    let metadata = [];
+    if (mdFile) {
+      try {
+        let raw = readFileSync(mdFile);
+        if (raw[0] === 0x1f && raw[1] === 0x8b) raw = (await import("node:zlib")).gunzipSync(raw);
+        metadata = [/^\s*(\{|0x)/.test(raw.subarray(0, 8).toString("latin1")) ? raw.toString("utf8") : raw];
+      }
+      catch (e) { console.log(JSON.stringify({ error: `--metadata: ${e.message}` })); process.exit(2); }
+    }
+    const out = await app.verify(citation, { offline: args.includes("--offline"), rpcUrl, rpcUrls, requireSources, metadata });
     console.log(JSON.stringify(out, null, 2));
     process.exit(out.verdict === "valid" ? 0 : out.verdict === "invalid" ? 1 : 3);
   } else if (sub === "ref") {

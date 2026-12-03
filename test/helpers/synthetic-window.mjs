@@ -16,6 +16,8 @@ import { buildTrie } from "./synthetic-trie.mjs";
 import { minimalProof } from "./minimal-proof.mjs";
 import { ALICE, ALICE_ID, BOB, BOB_ID, INSTR, SYN_GENESIS, PALLET } from "./synthetic-vouchers.mjs";
 import { signedRemark, inherent, bindPayload, pledgePayload } from "./synthetic-chain.mjs";
+import { syntheticMetadata, encodeEvents } from "./synthetic-metadata.mjs";
+import { SYSTEM_EVENTS_KEY, SYSTEM_EVENT_COUNT_KEY } from "../../src/events-proof.mjs";
 
 export { ALICE, ALICE_ID, BOB, BOB_ID, SYN_GENESIS, INSTR, signedRemark, inherent, bindPayload, pledgePayload };
 const h = (s) => "0x" + createHash("sha256").update(s).digest("hex");
@@ -39,7 +41,9 @@ export const credit = (name, o = {}) => ({ id: h(`wcredit-${name}`), v: { chain:
 
 /**
  * spec: { from, to, balance: {n: units}, hold: {n: units}, nonce: {n: k}, spec: {n: version},
- *         credits: {n: [credit,...]}, body: {n: [Buffer,...]}, aliceMissing: {n: true}, instrumentCount, layout }
+ *         credits: {n: [credit,...]}, body: {n: [Buffer,...]}, aliceMissing: {n: true}, instrumentCount, layout,
+ *         events: {n: [event,...]}, rawEvents: {n: Buffer}, eventCount: {n: k}, metaOpts: {version: opts} }
+ * Every block carries System::Events (default: one ExtrinsicSuccess) and System::EventCount.
  * Values carry forward: balance/nonce/hold/spec at n is the latest given at or below n.
  */
 export function makeWindowChain(spec = {}) {
@@ -60,6 +64,12 @@ export function makeWindowChain(spec = {}) {
     if (!spec.aliceMissing?.[n]) entries.push([systemAccountKey(ALICE_ID), accountInfo({ nonce: latest(spec.nonce, n, 3) })]);
     entries.push([systemAccountKey(BOB_ID), accountInfo({ nonce: 9 })]);
     entries.push([SYSTEM_LAST_RUNTIME_UPGRADE_KEY, encodeLastRuntimeUpgrade({ spec_version: latest(spec.spec, n, 1014042), spec_name: "flop-testnet" }, encodeCompact)]);
+    const sv = latest(spec.spec, n, 1014042);
+    const evList = spec.events?.[n] ?? [{ pallet: "System", event: "ExtrinsicSuccess", phase: 0 }];
+    const evBytes = spec.rawEvents?.[n] ?? encodeEvents(evList, spec.metaOpts?.[sv] ?? {});
+    if (evBytes.length) entries.push([SYSTEM_EVENTS_KEY, evBytes]);
+    const ec = spec.eventCount?.[n] ?? evList.length;
+    if (ec) entries.push([SYSTEM_EVENT_COUNT_KEY, Buffer.from([ec & 255, (ec >> 8) & 255, 0, 0])]);
     const cs = spec.credits?.[n] ?? [];
     entries.push([keys.creditCount(), encode.u32(spec.creditCount?.[n] ?? cs.length)]);
     for (const c of cs) entries.push([keys.credit(c.id), encode.credit(c.v)]);
@@ -72,7 +82,10 @@ export function makeWindowChain(spec = {}) {
     parent = hash;
   }
   const byHash = new Map([...blocks.values()].map((b) => [b.hash, b]));
-  return { from, to, blocks, byHash, head: blocks.get(to) };
+  const specAt = (n) => latest(spec.spec, n, 1014042);
+  const mdCache = new Map();
+  const metadataAt = (n) => { const v = specAt(n); if (!mdCache.has(v)) mdCache.set(v, toHex(syntheticMetadata(spec.metaOpts?.[v] ?? {}))); return mdCache.get(v); };
+  return { from, to, blocks, byHash, head: blocks.get(to), specAt, metadataAt };
 }
 
 const rpcHeader = (b) => ({ parentHash: b.parent_hash, number: "0x" + b.number.toString(16), stateRoot: b.state_root, extrinsicsRoot: b.extrinsics_root, digest: { logs: b.digest_logs } });
@@ -98,6 +111,8 @@ export function windowRpc(chain, ctl = {}) {
       case "state_getReadProof": {
         const b = chain.byHash.get(params?.[1]);
         if (!b) return fail("Unknown block");
+        if (ctl.failEvents?.[b.block.number] && params[0].includes(SYSTEM_EVENTS_KEY)) return fail("Request timeout");
+        if (ctl.dropEventNodes?.[b.block.number] && params[0].includes(SYSTEM_EVENTS_KEY)) return ok({ at: params[1], proof: minimalProof(b.block.state_root, params[0], b.nodes).slice(ctl.dropEventNodes[b.block.number]) });
         let proof = ctl.fullProofs ? b.nodes : minimalProof(b.block.state_root, params[0], b.nodes);
         if (ctl.dropFromProof?.[b.block.number]) proof = proof.slice(ctl.dropFromProof[b.block.number]);
         return ok({ at: params[1], proof });
@@ -109,7 +124,21 @@ export function windowRpc(chain, ctl = {}) {
         const ks = (b?.entries ?? []).map(([k]) => k).filter((k) => k.startsWith(prefix) && (!startKey || k > startKey)).sort();
         return ok(ks.slice(0, count));
       }
-      case "state_getRuntimeVersion": return ok({ specName: "flop-testnet", specVersion: 1014042, stateVersion: 1 });
+      case "state_getRuntimeVersion": {
+        const b = params?.[0] ? chain.byHash.get(params[0]) : chain.head;
+        // The runtime that runs block N+1 is the one in N's state: the synthetic upgrade lands at the block where spec changes.
+        const n = b ? b.block.number : chain.to;
+        return ok({ specName: "flop-testnet", specVersion: ctl.runtimeVersion ?? (chain.specAt(n + 1 <= chain.to ? n + 1 : n)), stateVersion: 1 });
+      }
+      case "state_getMetadata": {
+        ctl.metadataCalls = (ctl.metadataCalls ?? 0) + 1;
+        if (ctl.noMetadata) return fail("metadata unavailable");
+        const b = params?.[0] ? chain.byHash.get(params[0]) : chain.head;
+        if (!b) return fail("Unknown block");
+        if (ctl.metadata) return ok(ctl.metadata);
+        const n = b.block.number;
+        return ok(chain.metadataAt(n + 1 <= chain.to ? n + 1 : n));
+      }
       default: return fail();
     }
   };

@@ -104,6 +104,7 @@ node src/cli.mjs prove 5F... > citation.json # on-chain balance with a storage p
 node src/cli.mjs prove-vouchers 5F... > vouchers.json # voucher balances per leg with a storage proof (instrument set proven complete)
 node src/cli.mjs prove-claim-basis 5F... --samples 5 --spacing 600 > basis.json # claim basis: window-minimum voucher sizing + proven FLOPCLAIM remarks
 node src/cli.mjs prove-window 5F... --span 600 > window.json # proven absence across a block window (add --every-block for <= 120 blocks)
+node src/cli.mjs prove-window 5F... --events --span 16 > events.json # plus System::Events at every block (credits that land and settle between samples)
 node src/cli.mjs claim-remark --action bind --evm 0x... --evm-chain-id 998 --nonce 1   # build a remark payload to submit yourself (no network)
 node src/cli.mjs verify citation.json       # exit 0 valid, 1 invalid, 3 retry (finality unchecked / not finalized)
 node src/cli.mjs mcp                        # stdio MCP server (prints help on a terminal)
@@ -129,7 +130,7 @@ All `GET`, JSON, cached for 15–30 s (issue search for 15 min).
 | `/api/prove?address=a,b` | storage-proof citation of on-chain balances (`System::Account`) at the finalized block; 400 for a bad address, 502 if the RPC fails (`proof: null`) |
 | `/api/prove-vouchers?address=a&receipts=0x..,0x..` | voucher citation for one address: per-leg `Assets::Account` balances, holds, supply and optional pending receipts, proven at the finalized block; 400 for a bad address or receipt id, 502 if the RPC fails (`proof: null`) |
 | `/api/prove-claim-basis?address=a&samples=&spacing=&remarks=<block:index,...>&rpc2=` | claim-basis citation for one address (0.9.0): K finalized voucher samples, window-minimum sizing, proven FLOPCLAIM remarks, binding and liens. 400 bad input, 503 busy (retry), 502 RPC failure (`proof: null`) |
-| `/api/prove-window?address=a&from=&to=&span=&every_block=1&link=&extrinsics=<block:index,...>&rpc2=` | window citation for one address (0.10.0): proven absence across blocks (from, to] with Merkle range proofs at two or every finalized state root, linked headers, nonce-counted signed extrinsics. 400 bad input, 503 busy (retry), 502 RPC failure (`proof: null`) |
+| `/api/prove-window?address=a&from=&to=&span=&every_block=1&events=1&link=&extrinsics=<block:index,...>&rpc2=` | window citation for one address (0.10.0; `events=1` adds per-block `System::Events` proofs, 0.11.0, `window-proof@2`): proven absence across blocks (from, to] with Merkle range proofs at two or every finalized state root, linked headers, nonce-counted signed extrinsics. 400 bad input, 503 busy (retry), 502 RPC failure (`proof: null`) |
 | `/api/claim-remark?action=&evm_address=&evm_chain_id=&nonce=&contract=&note_id=` | builds a FLOPCLAIM remark payload for you to submit yourself; no network, never signs. 400 bad input |
 | `/api/head?tool=<name>` | finalized chain head (with `state_root`) and the tool's data path, the same `provenance` object MCP tools and the CLI attach |
 | `/api/health` | `{ ok, samples }` liveness probe |
@@ -162,7 +163,7 @@ A stdio MCP server, built with the official TypeScript SDK, exposes the same rea
 | `prove_balance` | `address` | **Proven** on-chain balance and nonce: a storage-proof citation at the finalized block |
 | `prove_vouchers` | `address`, `receipts?` | **Proven** voucher balances per leg (agent, miner fee, block reward), holds and network supply, plus optional pending receipts, as a voucher citation at the finalized block |
 | `prove_claim_basis` | `address`, `samples?`, `spacing?`, `remarks?`, `rpc_urls?` | **Proven** claim basis (0.9.0): K voucher citations at K finalized blocks, the window-minimum Agent balance as the sizing figure, optional proven `FLOPCLAIM` remarks (bind / pledge) with binding and liens. Sizing input only: nothing on FLOP locks a voucher |
-| `prove_window` | `address`, `from?`, `to?`, `span?`, `every_block?`, `link?`, `extrinsics?`, `rpc_urls?` | **Proven** absence across a block window (0.10.0): Merkle range proofs at two (or every) finalized state roots, linked headers, nonce-counted signed extrinsics; `result.gap` is `empty`, `not_empty` or `empty_at_proven_blocks_only` |
+| `prove_window` | `address`, `from?`, `to?`, `span?`, `every_block?`, `events?`, `link?`, `extrinsics?`, `rpc_urls?` | **Proven** absence across a block window (0.10.0; `events` adds per-block `System::Events` proofs decoded with pinned metadata, 0.11.0): Merkle range proofs at two (or every) finalized state roots, linked headers, nonce-counted signed extrinsics; `result.gap` is `empty`, `not_empty` or `empty_at_proven_blocks_only` |
 | `claim_remark` | `action`, `evm_address`, `evm_chain_id`, `nonce`, `contract?`, `note_id?`, `genesis?` | Builds a `FLOPCLAIM` remark payload and call data for you to submit yourself from your own wallet. No network; never signs |
 | `verify_citation` | `citation`, `offline?`, `rpc_url?`, `rpc_urls?`, `require_sources?` | Checks a citation (header hash, trie proof, then finality over RPC) and names every check |
 
@@ -282,7 +283,7 @@ Every MCP tool result and every CLI JSON output carries a `provenance` object, s
 }
 ```
 
-**Verify:** `verify_citation` (MCP) or `verify <citation.json|-> [--offline] [--rpc <https url>]` (CLI).
+**Verify:** `verify_citation` (MCP) or `verify <citation.json|-> [--offline] [--metadata <file>] [--rpc <https url>]` (CLI).
 
 1. Offline: the header fields must hash to `block.hash`; every storage key is re-derived from the item (`twox128` pallet/item prefix plus `blake2_128_concat(account_id)`, and the address must decode to `account_id`), never taken from the citation; the trie proof must give exactly `value` (or absence) under `block.state_root`; `decoded` must match the proven bytes; `block.time` must be the proven `Timestamp::Now`. Proof-node order, duplicates and extra nodes do not matter, but a missing node is an incomplete proof, never "absent".
 2. Online (unless `--offline`): re-fetch the header **by hash** and compare its `state_root`, check genesis, check that the canonical hash at that height is the cited hash, and check the node's finalized head is at or above it. The RPC is the one you choose (`FLOP_RPC_URL` or `--rpc`), never the `chain.rpc` written inside the citation.
@@ -370,10 +371,42 @@ Verdicts: `valid` (terminal), `invalid` (terminal; names the failed check), `pro
 **Rules it follows.** Finalized only (AlephBFT, reorg depth assumed 0, never the best head); every read pinned to a block hash and its `state_root`; block-dated (height, then extrinsic index); order independent (anchors, headers and extrinsics are sets: shuffle or duplicate them and the result does not change; two blocks at one height are `invalid`); terminal verdicts never downgrade, and more evidence only moves `empty_at_proven_blocks_only` to `empty` or `not_empty`, never `not_empty` back to empty.
 
 **Limits, stated plainly.**
-- State exists per block. A credit created and settled inside one block's execution never appears in any state root; ruling that out needs a per-block `System::Events` proof (not in 0.10.0). At the blocks checked for this release `Ledger::Credits` was always empty, so in practice a voucher arrival shows up as a `balance_change`.
+- State exists per block. A credit created and settled inside one block's execution never appears in any state root; ruling that out needs a per-block `System::Events` proof: use events mode (0.11.0, below). Window citations without events (`window-proof@1`) keep their 0.10.0 wording in `open` so they still verify. At the blocks checked for this release `Ledger::Credits` was always empty, so in practice a voucher arrival shows up as a `balance_change`.
 - Endpoint mode (no `every_block`) does not rule out a balance that moved and came back between the ends; `gap` says `empty_at_proven_blocks_only` and `open` says why.
 - Nonce counting assumes `CheckNonce` (one increment per included signed extrinsic) and no reaping; a nonce that goes down is reported and makes the count unknown. Remarks dispatched through a proxy or multisig are not signed by the account and are not FLOPCLAIM remarks.
 - More than 256 pending credits at a proven block is refused rather than truncated. Finality is the node's answer, not an AlephBFT justification checked here. Each proven block costs one read proof (about 19 KB, a few seconds on the public node); the hosted copy caps `every_block` with `WINDOW_MAX_DENSE_BLOCKS` (16) and a window proof costs 10 limiter hits.
+
+
+### Events completeness (0.11.0)
+
+**What it is for.** A range proof over `Ledger::Credits` says what was pending *at* a state root. `Ledger::Credits` is keyed by receipt hash (trie order is hash order) and the live counter falls when a credit settles, so a credit that lands and settles between two samples nets to zero and no set of state roots can say "none in this window". `--events` / `events=true` adds what happened *inside* each block: stock FRAME clears `System::Events` at the start of every block, so the `System::Events` value in block N's state is exactly what block N emitted. A storage proof of that value against N's `state_root`, for **every** N in (from, to], plus the headers linked by `parent_hash` from `from` to `to`, covers every block with no gap. No runtime change is needed.
+
+**Prove:** `prove_window` with `events: true` (MCP), `prove-window <ss58> --events [--from <n|0x..>] [--to <n|0x..>] [--span N]` (CLI) or `GET /api/prove-window?address=&events=1&from=&to=&span=` returns `schema: flop-voucher-tracker/window-proof@2`. Default span 16 blocks; at most 120 locally and `WINDOW_MAX_EVENT_BLOCKS` (16) on the hosted copy. Events need linked headers (`link=false` is refused). Combine with `every_block` when you also want the 0.10 state at every block.
+
+| Field | Meaning |
+| --- | --- |
+| `events.proofs[]` | one `state_getReadProof` per block in (from, to] for `System::Events`, `System::EventCount` and `System::LastRuntimeUpgrade` (the spec version that executed that block). 2 to 55 KB per block on FLOP Testnet, about 10 KB typical (9 trie nodes) |
+| `events.metadata[]` | one pin per runtime: `spec_name`, `spec_version`, the `blake2_256` of the runtime metadata (V14) and `at`, the block whose state holds the code that ran the window (the parent of its first block). `known_release_pin` says whether it equals the hash shipped in this release (`flop-testnet/1014042`: `0x885c58cb…c57c`) |
+| `events.failed[]` | blocks the node would not prove (informational; the fold names them anyway) |
+| `result.events.verdict` | `complete_empty`: every block in the window has a verified, decodable `System::Events` proof, the headers link, nothing names the account, and the voucher balance at both ends reconciles with the events. `not_empty`: block-dated `findings`. `incomplete_proof`: `missing[]` names each block without a verified, decodable proof (or `unreconciled_legs` says the balance moved by an amount the events do not add up to) |
+| `result.events.findings[]` | `{block, event_index, extrinsic, phase, kind, ...}` for every event naming the account: `credit_pending` (`Ledger.Credited`, with `replay_key`), `credit_issued` (`Ledger.Issued`, a settled session), `voucher_transfer_in` / `voucher_transfer_out` (`Ledger.Transferred`, with `counterparty`), `asset_*` (`Assets` events under a voucher instrument, with the balance `delta`), `hold_*` (`Holder.Held` / `Released` / `Burned`) |
+| `result.events.mentions[]` | other events naming the account (fees, channel opens, `System.NewAccount`): listed, not voucher findings |
+| `result.events.reconcile` | per leg: `Assets::Account` at `to` minus at `from` against the sum of the `Assets` event deltas. `reconciled`, `unreconciled` (fails the verdict), or `not_checked` (holds moved, or an `Assets` event with no known balance effect) |
+
+The live runtime (`flop-testnet` spec 1014042, metadata V14, read 2 Dec 2026) emits `Ledger.Credited(instrument, beneficiary, units, replay_key)`, `Ledger.Issued(instrument, beneficiary, units)`, `Ledger.Transferred(instrument, from, to, units)` and `Ledger.Reserved / Increased / Exited(hold, …)`; a settled session emits `Ledger.Issued` plus `Assets.Issued` of the same amount in the same extrinsic.
+
+With events, `result.gap` is `empty` only when `events.verdict` is `complete_empty` **and** every signed extrinsic from the account is accounted for by the nonce (a plain `system.remark` emits no event, so FLOPCLAIM remarks still need the nonce count); `empty_of_voucher_events` when the events are complete and empty but signed extrinsics are unaccounted; otherwise `not_empty` or `empty_at_proven_blocks_only`. Events mode supersedes the nonce-counted extrinsic set for **credit** coverage: same-block credits, third-party transfers in and out, and calls made through a proxy, multisig or sudo all emit events whoever signed them.
+
+**Verify:** `verify_citation` / `verify <file>` re-check every events proof against its header's `state_root` (keys fixed in code), read the pinned metadata from the node at the pinned block (its `blake2_256` must equal the pin and the runtime version must match, else `invalid`), re-decode every block and recompute `result` exactly. Offline, pass the metadata with `--metadata <file>` (raw SCALE, `0x` hex, a `state_getMetadata` JSON reply, or `.gz` of any; it must hash to the pin) or the verdict is `metadata_unavailable` (retry, never a guess). Get it with `curl -s -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"state_getMetadata","params":["<at>"]}' https://testnet.flop.network > metadata.json`.
+
+**Fail closed.** Each of these makes that block `missing` (so the verdict is `incomplete_proof`, never `complete_empty`): no proof from the node, a proof that does not verify (in a citation: `invalid`), events the pinned metadata cannot decode exactly (unknown pallet or event index, `BitSequence`, a length past the end, one trailing byte), `EventCount` different from the decoded count, no `LastRuntimeUpgrade`, no metadata pin for the block's spec version, or metadata that lacks the `Ledger`, `Assets` and `Holder` event shapes the classifier relies on. Only metadata V14 is accepted. A runtime upgrade inside the window fails closed as in 0.10.
+
+**Limits, stated plainly.**
+- Events are what the runtime chooses to emit. A storage write with no event is caught only by the balance reconciliation at the two ends (and by `every_block` state, if asked for).
+- The metadata is the node's (pinned by hash and cross-checked on `--rpc2` nodes); the runtime code itself is not proven here (the wasm is megabytes).
+- `Ledger.Reserved / Increased / Exited` are keyed by hold id only; they count for the account only through `Holder` events naming it (`ledger_hold_events_unattributed` counts the rest).
+- Finality is still the node's answer, not an AlephBFT justification checked here; only finalized blocks are read.
+- Long windows are slow on the public node (10 to 20 s per read proof); use several short windows.
 
 ### Data path per tool
 
@@ -391,7 +424,7 @@ Verdicts: `valid` (terminal), `invalid` (terminal; names the failed check), `pro
 | `prove_balance` | **Proven.** `System::Account` + `Timestamp::Now` with `state_getReadProof` at the finalized head (`FLOP_RPC_URL`) | Live on every call, never cached |
 | `prove_vouchers` | **Proven.** `Ledger::Instruments` (+ counter), `Assets::Asset`, `Assets::Account`, `Holder::BalancesOnHold`, `Ledger::CounterForCredits` and any listed `Ledger::Credits` with one `state_getReadProof` at the finalized head; instrument ids are listed with `state_getKeysPaged` and then proven complete | Live on every call, never cached |
 | `prove_claim_basis` | **Proven.** K x the `prove_vouchers` storage set at K finalized blocks, plus optional remark extrinsics proven against `extrinsics_root` (`chain_getBlock`), each block confirmed on every configured node | Live on every call, never cached |
-| `prove_window` | **Proven.** One `state_getReadProof` per proven block (range proofs of `Ledger::Credits` and `Ledger::Instruments`, point proofs of the account entries), `chain_getHeader` for every linked block, `chain_getBlock` for extrinsic hints | Live on every call, never cached |
+| `prove_window` | **Proven.** One `state_getReadProof` per proven block (range proofs of `Ledger::Credits` and `Ledger::Instruments`, point proofs of the account entries), `chain_getHeader` for every linked block, `chain_getBlock` for extrinsic hints; with `events`, one more `state_getReadProof` per block (`System::Events`, `EventCount`, `LastRuntimeUpgrade`) and `state_getMetadata` + `state_getRuntimeVersion` once per runtime at the pinned block | Live on every call, never cached |
 | `claim_remark` | None. Built from the arguments; no network | n/a |
 | `verify_citation` | The citation you pass in (offline checks), then the RPC: header by hash, canonical hash, finalized head | Live on every call |
 

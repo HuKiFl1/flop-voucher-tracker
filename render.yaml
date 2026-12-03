@@ -31,6 +31,13 @@ services:
       # Window proofs (0.10.0): every_block mode proves each block one by one; keep it small on the free plan.
       - key: WINDOW_MAX_DENSE_BLOCKS
         value: "16"
+      # Events mode (0.11.0): one System::Events read proof per block (2 to 55 KB); keep windows short.
+      - key: WINDOW_MAX_EVENT_BLOCKS
+        value: "16"
+      - key: EVENTS_RPC_TIMEOUT_MS
+        value: "30000"
+      - key: EVENTS_VERIFY_MAX_CONCURRENT
+        value: "2"
       # testnet.flop.network answers 429 under load: one finalized-head read per 10 s, 5 s timeout, no retry storm.
       - key: HEAD_CACHE_MS
         value: "10000"
