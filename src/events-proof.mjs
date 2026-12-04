@@ -124,6 +124,7 @@ export function eventsProofAt(block, proof) {
  */
 export function blockEvents(raw, mdBySpec, accountId, instruments) {
   const base = { number: raw.number, hash: raw.hash, runtime: raw.runtime };
+  if (raw.executing && !raw.executing.ok) return { ...base, ok: false, reason: raw.executing.reason };
   if (!raw.runtime) return { ...base, ok: false, reason: "no System::LastRuntimeUpgrade at this block; cannot pin the decoder" };
   const key = `${raw.runtime.spec_name}/${raw.runtime.spec_version}`;
   const md = mdBySpec.get(key);
@@ -246,3 +247,114 @@ export function foldEvents({ blocks, linked, A, B, pins = [] }) {
     ledger_hold_events_unattributed: holdsUnattributed,
   };
 }
+
+/* ------------------- executing runtime per block (0.11.1) ------------------ */
+// Which runtime encoded block N's events? The one whose :code is in parent(N)'s
+// state. Stock FRAME (frame_executive::initialize_block) compares
+// System::LastRuntimeUpgrade with its own RuntimeVersion at the start of the
+// block, before extrinsics run, and writes LastRuntimeUpgrade = its own version
+// when `current.spec_version > last.spec_version || current.spec_name !=
+// last.spec_name`. So the value in N's state names the runtime that executed N.
+// state_getRuntimeVersion(N) is a runtime API call against N's own state: on a
+// set_code block (digest item 0x08 RuntimeEnvironmentUpdated in N's header) N's
+// state already holds the new :code, so it names the new spec one block early.
+//
+// Assumption (documented in README / AGENTS.md): the chain runs the stock FRAME
+// executive and writes :code directly (system_version <= 2; FLOP Testnet reports
+// system_version 1). Unusual paths (a migration that rewrites
+// LastRuntimeUpgrade, an upgrade without a spec_version / spec_name change, a
+// spec_version downgrade, pending-code enactment that moves the digest) are not
+// assumed away: they are detected by the cross-check below and fail closed.
+
+/** sp_runtime DigestItem::RuntimeEnvironmentUpdated (SCALE variant index 8, no fields). */
+export const RUNTIME_ENVIRONMENT_UPDATED_LOG = "0x08";
+export const headerSignalsRuntimeEnvironmentUpdate = (header) =>
+  Array.isArray(header?.digest_logs) && header.digest_logs.some((l) => String(l).toLowerCase() === RUNTIME_ENVIRONMENT_UPDATED_LOG);
+
+const rtKey = (r) => (r ? `${r.spec_name}/${r.spec_version}` : "missing");
+const sameRt = (a, b) => !!a && !!b && a.spec_version === b.spec_version && a.spec_name === b.spec_name;
+
+/**
+ * Cross-checks the executing runtime of block N. Pure.
+ *   lru:        proven System::LastRuntimeUpgrade at N, or null
+ *   parentLru:  proven System::LastRuntimeUpgrade at parent(N), or null
+ *   codeChange: N's header carries RuntimeEnvironmentUpdated (set_code in N)
+ *   parentCodeChange: parent(N)'s header carries it (set_code in parent(N))
+ *   parentNodeRuntime: state_getRuntimeVersion(parent(N)) from the node, or null
+ *   nodeRuntime: state_getRuntimeVersion(N) from the node, or null
+ * Returns { ok: true, spec, node_check } or { ok: false, reason }.
+ * node_check: "matched" (node runtime at parent(N) equals the executing spec),
+ *   "unavailable" (no node answer; the proven checks still ran), or
+ *   "not_used_parent_is_set_code_block" (parent(N) is a set_code block, so the
+ *   node's runtime there is the next runtime, not the one that executed N).
+ */
+export function checkExecutingRuntime({ number, lru, parentLru, parentKnown = true, codeChange = false, parentCodeChange = false, parentNodeRuntime = null, nodeRuntime = null }) {
+  const fail = (reason) => ({ ok: false, reason: `executing runtime at #${number}: ${reason}` });
+  if (!lru) return fail("no System::LastRuntimeUpgrade in this block's state; cannot pin the decoder");
+  // parentKnown: false when the parent's LastRuntimeUpgrade was not proven (no
+  // verified proof for the parent). That block is itself missing, so the window
+  // is incomplete_proof anyway; the child is still decoded with its own proven
+  // LastRuntimeUpgrade unless the parent header signals a code change, where the
+  // parent value is needed to tell a normal upgrade from an unusual one.
+  if (!parentKnown) {
+    if (parentCodeChange) return fail(`the parent #${number - 1} signals a runtime environment update and its LastRuntimeUpgrade is not proven; cannot cross-check`);
+  } else {
+    if (!parentLru) return fail(`no System::LastRuntimeUpgrade at the parent #${number - 1}; cannot cross-check`);
+    if (lru.spec_version < parentLru.spec_version) return fail(`LastRuntimeUpgrade went down (${rtKey(parentLru)} at #${number - 1}, ${rtKey(lru)} here); spec versions only go up on stock FRAME`);
+    const changed = !sameRt(lru, parentLru);
+    if (changed && codeChange) return fail(`LastRuntimeUpgrade changed in this block (${rtKey(parentLru)} -> ${rtKey(lru)}) and this block's header signals a runtime environment update; stock FRAME writes it in the next block`);
+    if (changed && !parentCodeChange) return fail(`LastRuntimeUpgrade changed from the parent (${rtKey(parentLru)} -> ${rtKey(lru)}) but the parent #${number - 1} has no RuntimeEnvironmentUpdated digest`);
+    if (!changed && parentCodeChange) return fail(`the parent #${number - 1} signals a runtime environment update but LastRuntimeUpgrade is unchanged (${rtKey(lru)}); a code change without a spec_version / spec_name bump is not detectable here`);
+  }
+  // state_getRuntimeVersion(parent(N)) runs the runtime in parent(N)'s state,
+  // which is the runtime that executed N, UNLESS parent(N) is itself a set_code
+  // block (then it is the next runtime). Checked only when parent(N) is not.
+  let node_check = "unavailable";
+  if (parentNodeRuntime && !parentCodeChange) {
+    if (!sameRt(parentNodeRuntime, lru)) return fail(`the node reports runtime ${rtKey(parentNodeRuntime)} at the parent #${number - 1}, LastRuntimeUpgrade here is ${rtKey(lru)}`);
+    node_check = "matched";
+  } else if (parentCodeChange) {
+    node_check = "not_used_parent_is_set_code_block";
+  }
+  // state_getRuntimeVersion(N): one block early on a set_code block N. Anywhere
+  // else it must equal LastRuntimeUpgrade at N. Never used to select a decoder.
+  if (nodeRuntime && !codeChange && !sameRt(nodeRuntime, lru)) return fail(`the node reports runtime ${rtKey(nodeRuntime)} at #${number} but this block has no RuntimeEnvironmentUpdated digest and LastRuntimeUpgrade here is ${rtKey(lru)}`);
+  return { ok: true, spec: lru, node_check };
+}
+
+/**
+ * Applies checkExecutingRuntime to every proven block in (A, B]. Pure and order
+ * independent (inputs are keyed by height).
+ *   raws:      from eventsProofAt, blocks in (A, B]
+ *   A:         window-start snapshot (its proven LastRuntimeUpgrade is parent(A+1)'s)
+ *   headers:   linked headers A..B (each hashes to its hash; digest_logs included)
+ *   nodeRuntimeByNumber: Map(number -> {spec_name, spec_version}) from
+ *              state_getRuntimeVersion at blocks A..B; a block not in the map
+ *              was not answered (or not asked)
+ * Returns the raws with `executing` attached; blockEvents refuses to decode a
+ * block whose `executing.ok` is false.
+ */
+export function executingRuntimes({ raws, A, headers, nodeRuntimeByNumber = new Map() }) {
+  const hdr = new Map(headers.map((h) => [h.number, h]));
+  const lru = new Map();
+  if (A) lru.set(A.number, A.runtime ?? null);
+  // Order independent: a proven value at a height beats a proven absence there.
+  for (const r of [...raws].sort((a, b) => a.number - b.number || (a.hash < b.hash ? -1 : 1))) {
+    if (!lru.has(r.number) || (lru.get(r.number) == null && r.runtime)) lru.set(r.number, r.runtime ?? null);
+  }
+  const sorted = [...raws].sort((a, b) => a.number - b.number || (a.hash < b.hash ? -1 : 1));
+  return sorted.map((r) => {
+    const executing = checkExecutingRuntime({
+      number: r.number,
+      lru: r.runtime,
+      parentLru: lru.has(r.number - 1) ? lru.get(r.number - 1) : null,
+      parentKnown: lru.has(r.number - 1),
+      codeChange: headerSignalsRuntimeEnvironmentUpdate(hdr.get(r.number)),
+      parentCodeChange: headerSignalsRuntimeEnvironmentUpdate(hdr.get(r.number - 1)),
+      parentNodeRuntime: nodeRuntimeByNumber.get(r.number - 1) ?? null,
+      nodeRuntime: nodeRuntimeByNumber.get(r.number) ?? null,
+    });
+    return { ...r, executing };
+  });
+}
+

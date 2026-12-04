@@ -66,7 +66,7 @@ import { bodyBuffers, findExtrinsicsLayout, verifyExtrinsicInclusion } from "./o
 import { readClaimExtrinsic } from "./claim-remark.mjs";
 import {
   EVENT_PROOF_KEYS, SYSTEM_EVENTS_KEY, SYSTEM_EVENT_COUNT_KEY, MAX_EVENT_BLOCKS, KNOWN_METADATA,
-  eventsProofAt, blockEvents, foldEvents,
+  eventsProofAt, blockEvents, foldEvents, executingRuntimes,
 } from "./events-proof.mjs";
 import { parseMetadata, metadataHash } from "./scale-metadata.mjs";
 
@@ -620,6 +620,21 @@ async function withRetries(fn, retries) {
  * it), and decodes. A block whose proof the node will not give or that does not
  * verify is reported in `failed` and left out, so the fold names it missing.
  */
+/** state_getRuntimeVersion at each given header, as Map(number -> {spec_name, spec_version}); a failed read is left out. */
+async function nodeRuntimesAt(rpc, hs, retries) {
+  const out = new Map();
+  for (let i = 0; i < hs.length; i += 16) {
+    const group = hs.slice(i, i + 16);
+    let reps = null;
+    try { reps = await withRetries(() => rpc.batch(group.map((h) => ["state_getRuntimeVersion", [h.hash]])), retries); } catch { reps = null; }
+    group.forEach((h, j) => {
+      const rv = reps?.[j];
+      if (rv && typeof rv === "object" && Number.isSafeInteger(rv.specVersion) && typeof rv.specName === "string") out.set(h.number, { spec_name: rv.specName, spec_version: rv.specVersion });
+    });
+  }
+  return out;
+}
+
 async function citeEvents({ rpc, others, headers, A, retries, batch, accountId }) {
   const inWin = headers.filter((h) => h.number > A.number);
   const raws = [], proofs = [], failed = [];
@@ -667,14 +682,25 @@ async function citeEvents({ rpc, others, headers, A, retries, batch, accountId }
       failed.push({ block: r.number, reason: `metadata for ${k}: ${String(e?.message ?? e).slice(0, 160)}` });
     }
   }
+  // Executing runtime per block (0.11.1): LastRuntimeUpgrade at N, cross-checked
+  // against the parent's proven value, the RuntimeEnvironmentUpdated digests in
+  // the headers, and the node's state_getRuntimeVersion.
+  const nodeRt = await nodeRuntimesAt(rpc, headers.filter((h) => h.number >= A.number), retries);
+  const checked = executingRuntimes({ raws, A, headers, nodeRuntimeByNumber: nodeRt });
   const instruments = Object.fromEntries(Object.entries(A.legs).map(([l, v]) => [v.instrument, l]));
-  const blocks = raws.map((r) => blockEvents(r, mdBySpec, accountId, instruments));
+  const blocks = checked.map((r) => blockEvents(r, mdBySpec, accountId, instruments));
   return {
     cite: {
       keys: { events: SYSTEM_EVENTS_KEY, event_count: SYSTEM_EVENT_COUNT_KEY, last_runtime_upgrade: SYSTEM_LAST_RUNTIME_UPGRADE_KEY },
       metadata: pins,
       proofs: proofs.sort((a, b) => (a.block_hash < b.block_hash ? -1 : 1)),
       failed: failed.sort((a, b) => a.block - b.block),
+      // The node's state_getRuntimeVersion at A..B, as recorded when citing
+      // (the node's word, not proven). Offline verify replays the cross-check
+      // with these; online verify requires the node to repeat them.
+      node_runtime_versions: headers.filter((h) => h.number >= A.number && nodeRt.has(h.number))
+        .map((h) => ({ block_hash: h.hash, ...nodeRt.get(h.number) }))
+        .sort((a, b) => (a.block_hash < b.block_hash ? -1 : 1)),
     },
     fold: { blocks, pins },
   };
@@ -810,8 +836,41 @@ export async function verifyWindow(c, { rpcs = [], offline = false, requireSourc
         mdBySpec.set(k, m);
       }
     }
+    // Executing runtime per block (0.11.1), same cross-check as when citing.
+    // Online, state_getRuntimeVersion is read at A..B from the verifying node;
+    // offline it is not asked, and the node comparison is reported as unavailable
+    // (the proven LastRuntimeUpgrade and header-digest checks still run).
+    const rtNode = offline ? null : rpcs.find(Boolean) ?? null;
+    const windowHeaders = headers.filter((h) => h.number >= sA.number && h.number <= sB.number);
+    const recorded = new Map();
+    if (c.events.node_runtime_versions !== undefined) {
+      const arr = c.events.node_runtime_versions;
+      if (!check("events: recorded node runtime versions", Array.isArray(arr) && arr.length <= MAX_EVENT_BLOCKS + 1, "node_runtime_versions must be an array")) return done("invalid");
+      for (const [i, x] of arr.entries()) {
+        const h = byHash.get(String(x?.block_hash ?? "").toLowerCase());
+        const ok = !!h && h.number >= sA.number && h.number <= sB.number && typeof x.spec_name === "string" && Number.isSafeInteger(x.spec_version) && !recorded.has(h.number);
+        if (!check(`node_runtime_versions[${i}]`, ok, ok ? null : "malformed or duplicate, or names a block outside [from, to]")) return done("invalid");
+        recorded.set(h.number, { spec_name: x.spec_name, spec_version: x.spec_version });
+      }
+    }
+    let nodeRt = recorded;
+    if (rtNode) {
+      let fresh = new Map();
+      try { fresh = await nodeRuntimesAt(rtNode, windowHeaders, 1); } catch { fresh = new Map(); }
+      for (const [n, r] of recorded) {
+        const f = fresh.get(n);
+        if (f && (f.spec_name !== r.spec_name || f.spec_version !== r.spec_version)) {
+          check("events: recorded node runtime versions", false, `${hostOf(rtNode.rpcUrl)} reports runtime ${f.spec_name}/${f.spec_version} at #${n}, the citation recorded ${r.spec_name}/${r.spec_version}`);
+          return done("invalid");
+        }
+      }
+      nodeRt = new Map([...recorded, ...fresh]);
+    }
+    const checked = executingRuntimes({ raws, A: sA, headers, nodeRuntimeByNumber: nodeRt });
+    const flagged = checked.filter((r) => !r.executing.ok);
+    check("events: executing runtime", true, `${checked.length - flagged.length} block(s) pinned to System::LastRuntimeUpgrade at the block and cross-checked${flagged.length ? `; ${flagged.length} flagged, not decoded` : ""}${rtNode ? "" : recorded.size ? " (recorded node runtime versions replayed: offline)" : " (node runtime version not recorded or asked: offline)"}`);
     const instruments = Object.fromEntries(Object.entries(sA.legs).map(([l, v]) => [v.instrument, l]));
-    evFold = { blocks: raws.map((r) => blockEvents(r, mdBySpec, accountId, instruments)), pins };
+    evFold = { blocks: checked.map((r) => blockEvents(r, mdBySpec, accountId, instruments)), pins };
   }
 
   // 3. Extrinsics.

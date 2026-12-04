@@ -42,7 +42,9 @@ export const credit = (name, o = {}) => ({ id: h(`wcredit-${name}`), v: { chain:
 /**
  * spec: { from, to, balance: {n: units}, hold: {n: units}, nonce: {n: k}, spec: {n: version},
  *         credits: {n: [credit,...]}, body: {n: [Buffer,...]}, aliceMissing: {n: true}, instrumentCount, layout,
- *         events: {n: [event,...]}, rawEvents: {n: Buffer}, eventCount: {n: k}, metaOpts: {version: opts} }
+ *         events: {n: [event,...]}, rawEvents: {n: Buffer}, eventCount: {n: k}, metaOpts: {version: opts},
+ *         envUpdated: {n: true} (RuntimeEnvironmentUpdated digest 0x08 in N's header: a set_code block),
+ *         lruMissing: {n: true} (no System::LastRuntimeUpgrade), specName: {n: name} }
  * Every block carries System::Events (default: one ExtrinsicSuccess) and System::EventCount.
  * Values carry forward: balance/nonce/hold/spec at n is the latest given at or below n.
  */
@@ -63,7 +65,7 @@ export function makeWindowChain(spec = {}) {
     if (hold) entries.push([keys.onHold(INSTR.agent, ALICE_ID), encode.u128(hold)]);
     if (!spec.aliceMissing?.[n]) entries.push([systemAccountKey(ALICE_ID), accountInfo({ nonce: latest(spec.nonce, n, 3) })]);
     entries.push([systemAccountKey(BOB_ID), accountInfo({ nonce: 9 })]);
-    entries.push([SYSTEM_LAST_RUNTIME_UPGRADE_KEY, encodeLastRuntimeUpgrade({ spec_version: latest(spec.spec, n, 1014042), spec_name: "flop-testnet" }, encodeCompact)]);
+    if (!spec.lruMissing?.[n]) entries.push([SYSTEM_LAST_RUNTIME_UPGRADE_KEY, encodeLastRuntimeUpgrade({ spec_version: latest(spec.spec, n, 1014042), spec_name: latest(spec.specName, n, "flop-testnet") }, encodeCompact)]);
     const sv = latest(spec.spec, n, 1014042);
     const evList = spec.events?.[n] ?? [{ pallet: "System", event: "ExtrinsicSuccess", phase: 0 }];
     const evBytes = spec.rawEvents?.[n] ?? encodeEvents(evList, spec.metaOpts?.[sv] ?? {});
@@ -76,7 +78,7 @@ export function makeWindowChain(spec = {}) {
     const st = buildTrie(entries);
     const body = spec.body?.[n] ?? [inherent(1_764_600_000_000 + n * 1000)];
     const t = orderedTrie(body, spec.layout ?? 0);
-    const block = { number: n, parent_hash: parent, state_root: st.root, extrinsics_root: t.root, digest_logs: [] };
+    const block = { number: n, parent_hash: parent, state_root: st.root, extrinsics_root: t.root, digest_logs: [...(spec.envUpdated?.[n] ? ["0x08"] : [])] };
     const hash = headerHash(block);
     blocks.set(n, { block, hash, nodes: st.nodes, entries, body });
     parent = hash;
@@ -128,7 +130,7 @@ export function windowRpc(chain, ctl = {}) {
         const b = params?.[0] ? chain.byHash.get(params[0]) : chain.head;
         // The runtime that runs block N+1 is the one in N's state: the synthetic upgrade lands at the block where spec changes.
         const n = b ? b.block.number : chain.to;
-        return ok({ specName: "flop-testnet", specVersion: ctl.runtimeVersion ?? (chain.specAt(n + 1 <= chain.to ? n + 1 : n)), stateVersion: 1 });
+        return ok({ specName: "flop-testnet", specVersion: ctl.runtimeVersion ?? (chain.specAt(n + 1)), stateVersion: 1 });
       }
       case "state_getMetadata": {
         ctl.metadataCalls = (ctl.metadataCalls ?? 0) + 1;
@@ -137,7 +139,7 @@ export function windowRpc(chain, ctl = {}) {
         if (!b) return fail("Unknown block");
         if (ctl.metadata) return ok(ctl.metadata);
         const n = b.block.number;
-        return ok(chain.metadataAt(n + 1 <= chain.to ? n + 1 : n));
+        return ok(chain.metadataAt(n + 1));
       }
       default: return fail();
     }

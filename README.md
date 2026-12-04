@@ -399,7 +399,7 @@ With events, `result.gap` is `empty` only when `events.verdict` is `complete_emp
 
 **Verify:** `verify_citation` / `verify <file>` re-check every events proof against its header's `state_root` (keys fixed in code), read the pinned metadata from the node at the pinned block (its `blake2_256` must equal the pin and the runtime version must match, else `invalid`), re-decode every block and recompute `result` exactly. Offline, pass the metadata with `--metadata <file>` (raw SCALE, `0x` hex, a `state_getMetadata` JSON reply, or `.gz` of any; it must hash to the pin) or the verdict is `metadata_unavailable` (retry, never a guess). Get it with `curl -s -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"state_getMetadata","params":["<at>"]}' https://testnet.flop.network > metadata.json`.
 
-**Fail closed.** Each of these makes that block `missing` (so the verdict is `incomplete_proof`, never `complete_empty`): no proof from the node, a proof that does not verify (in a citation: `invalid`), events the pinned metadata cannot decode exactly (unknown pallet or event index, `BitSequence`, a length past the end, one trailing byte), `EventCount` different from the decoded count, no `LastRuntimeUpgrade`, no metadata pin for the block's spec version, or metadata that lacks the `Ledger`, `Assets` and `Holder` event shapes the classifier relies on. Only metadata V14 is accepted. A runtime upgrade inside the window fails closed as in 0.10.
+**Fail closed.** Each of these makes that block `missing` (so the verdict is `incomplete_proof`, never `complete_empty`): no proof from the node, a proof that does not verify (in a citation: `invalid`), events the pinned metadata cannot decode exactly (unknown pallet or event index, `BitSequence`, a length past the end, one trailing byte), `EventCount` different from the decoded count, no `LastRuntimeUpgrade`, a failed executing-runtime cross-check (0.11.1, below), no metadata pin for the block's spec version, or metadata that lacks the `Ledger`, `Assets` and `Holder` event shapes the classifier relies on. Only metadata V14 is accepted. A runtime upgrade inside the window fails closed as in 0.10.
 
 **Limits, stated plainly.**
 - Events are what the runtime chooses to emit. A storage write with no event is caught only by the balance reconciliation at the two ends (and by `every_block` state, if asked for).
@@ -407,6 +407,36 @@ With events, `result.gap` is `empty` only when `events.verdict` is `complete_emp
 - `Ledger.Reserved / Increased / Exited` are keyed by hold id only; they count for the account only through `Holder` events naming it (`ledger_hold_events_unattributed` counts the rest).
 - Finality is still the node's answer, not an AlephBFT justification checked here; only finalized blocks are read.
 - Long windows are slow on the public node (10 to 20 s per read proof); use several short windows.
+
+### Executing runtime per block (0.11.1)
+
+**The edge (Technocore builders 42193, confirmed in 42194).** Block N's events are encoded by the runtime that executed N, which is the `:code` in parent(N)'s state. `state_getRuntimeVersion(N)` is a runtime API call against N's own state. On a `set_code` block that state already holds the new `:code`, so the node names the new spec one block early. `System::LastRuntimeUpgrade` in N's state is written by the runtime that executed N (stock FRAME `frame_executive` compares it with its own `RuntimeVersion` at the start of the block, before extrinsics, and updates it when `spec_version` went up or `spec_name` changed). So the decoder for block N is chosen by the `System::LastRuntimeUpgrade` proven in N's events proof, never by `state_getRuntimeVersion(N)`.
+
+Checked on FLOP Testnet: block 745004 is a `set_code` block (its header carries the `RuntimeEnvironmentUpdated` digest item, `0x08`). `System::LastRuntimeUpgrade` at 745004 is `flop-testnet/1014042`; `state_getRuntimeVersion(745004)` is `flop-testnet/1014047`. At 745005 both say 1014047. Fixture: `test/fixtures/set-code-boundary-live.json`.
+
+**Upgrade-boundary caveat (42195): is `LastRuntimeUpgrade` the executing spec on migrations or unusual upgrade paths?** On stock FRAME, yes: the executive writes it in `initialize_block`, before extrinsics, and only the new runtime writes it. It is not guaranteed for a runtime with a custom executive, a migration that rewrites `LastRuntimeUpgrade`, a code change that keeps `spec_version` and `spec_name` (FRAME only updates it on a spec_version increase or spec_name change), a spec_version downgrade, or pending-code enactment (`system_version` >= 3 moves the digest away from the block where `:code` changes). So 0.11.1 does not rely on it alone. For every block N in (from, to] it cross-checks:
+
+| Check | Evidence | Proven? |
+| --- | --- | --- |
+| `System::LastRuntimeUpgrade` at N | N's events proof against N's `state_root` | yes |
+| `System::LastRuntimeUpgrade` at parent(N) | parent(N)'s events proof, or the window-start anchor at `from` | yes |
+| `set_code` in N or parent(N) | digest item `0x08` (`RuntimeEnvironmentUpdated`) in the header, which is part of the block hash | yes (header re-hashed) |
+| node's runtime at N and parent(N) | `state_getRuntimeVersion`, recorded in `events.node_runtime_versions` | no, the node's word |
+
+Block N is **flagged** (named in `result.events.missing`, verdict `incomplete_proof`, never decoded) when:
+- `LastRuntimeUpgrade` is missing at N, or proven absent at parent(N);
+- `LastRuntimeUpgrade` spec_version went down from parent(N) to N;
+- it changed from parent(N) but parent(N)'s header has no `RuntimeEnvironmentUpdated` digest (parent/child disagreement);
+- it changed in N and N's own header signals a runtime environment update (stock FRAME writes it one block later);
+- parent(N) signals a runtime environment update but `LastRuntimeUpgrade` is unchanged (a code change without a spec_version / spec_name bump);
+- the node reports a different runtime at parent(N), unless parent(N) is itself a `set_code` block (there the node's runtime is the next one, so it is not used);
+- the node reports a different runtime at N and N is not a `set_code` block.
+
+Expected, not flagged: on a `set_code` block N the node's `state_getRuntimeVersion(N)` names the new spec while `LastRuntimeUpgrade` names the old one. N is decoded with the old spec.
+
+**Assumption, stated.** The chain runs the stock FRAME executive and writes `:code` directly (`system_version` <= 2; FLOP Testnet reports `system_version` 1). The `RuntimeEnvironmentUpdated` digest is also emitted by `set_heap_pages`, so a heap-pages change with no code change flags the next block too (conservative). The `:code` blob itself is not proven (a storage proof of it is about 2.6 MB and over the proof-node size limit). If the parent's events proof was not obtained, the parent value is not cross-checked unless the parent header signals a code change; that parent block is itself missing, so the window is already `incomplete_proof`.
+
+**Offline vs online.** Citing records the node's `state_getRuntimeVersion` at `from`..`to` in `events.node_runtime_versions`. Offline verify replays the cross-check with those recorded values (the node's word). Online verify asks the node again and returns `invalid` if it contradicts a recorded value. Older 0.11.0 citations have no recorded values; offline they get the proven checks only.
 
 ### Data path per tool
 

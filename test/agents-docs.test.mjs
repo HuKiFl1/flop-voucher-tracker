@@ -136,5 +136,5 @@ test("docs describe events completeness (0.11.0): flag, schema, verdicts, metada
   assert.match(agents, /prove-window <ss58> \[--from <n\|0x\.\.>\] \[--to <n\|0x\.\.>\] \[--span N\] \[--every-block\] \[--events\]/);
   assert.ok(hosting.includes("WINDOW_MAX_EVENT_BLOCKS") && render.includes("WINDOW_MAX_EVENT_BLOCKS"));
   assert.match(changelog, /^## 0\.11\.0/m);
-  assert.equal(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version, "0.11.0");
+  assert.equal(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version, "0.11.1");
 });
