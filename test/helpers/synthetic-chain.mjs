@@ -12,6 +12,7 @@ import { encodeCompact } from "../../src/trie.mjs";
 import { orderedTrie } from "../../src/ordered-trie.mjs";
 import { encodeClaimRemark, encodeRemarkCall } from "../../src/claim-remark.mjs";
 import { buildTrie } from "./synthetic-trie.mjs";
+import { CODE_KEY } from "../../src/events-proof.mjs";
 import { ALICE, ALICE_ID, BOB, BOB_ID, INSTR, SYN_GENESIS, PALLET } from "./synthetic-vouchers.mjs";
 
 export { ALICE, ALICE_ID, BOB, BOB_ID, SYN_GENESIS };
@@ -41,7 +42,9 @@ export const pledgePayload = (o = {}) => encodeClaimRemark({ action: "pledge", g
 
 /**
  * spec: { heights: [..], balance: {height: units}, hold: {height: units}, specVersion: {height: n},
- *         time: {height: ms}, body: {height: [Buffer,...]}, layout: 0|1, genesis }
+ *         time: {height: ms}, body: {height: [Buffer,...]}, layout: 0|1, genesis,
+ *         code: {height: label} (carries forward; default "code-spec-1014042"),
+ *         envUpdated: {height: true}, wideAccount: {height: true}, noCode: {height: true} }
  */
 export function makeChain(spec = {}) {
   const genesis = spec.genesis ?? SYN_GENESIS;
@@ -61,10 +64,19 @@ export function makeChain(spec = {}) {
     entries.push([keys.account(INSTR.agent, ALICE_ID), encode.assetAccount({ balance: bal })]);
     entries.push([keys.account(INSTR.agent, BOB_ID), encode.assetAccount({ balance: 5n * E })]);
     if (spec.hold?.[n]) entries.push([keys.onHold(INSTR.agent, ALICE_ID), encode.u128(spec.hold[n])]);
+    const latest = (m, dflt) => { const ks = Object.keys(m ?? {}).map(Number).filter((k) => k <= n).sort((a, b) => a - b); return ks.length ? m[ks[ks.length - 1]] : dflt; };
+    if (!spec.noCode?.[n]) {
+      const label = latest(spec.code, "code-spec-1014042");
+      entries.push([CODE_KEY, Buffer.from(`synthetic runtime code :: ${label} :: `.padEnd(64, "x"))]);
+    }
+    if (spec.wideAccount?.[n]) {
+      const i = entries.findIndex(([k]) => k === keys.account(INSTR.agent, ALICE_ID));
+      if (i >= 0) entries[i][1] = Buffer.concat([entries[i][1], Buffer.from([0xff])]);
+    }
     const st = buildTrie(entries);
     const body = spec.body?.[n] ?? [inherent(ms)];
     const t = orderedTrie(body, layout);
-    const block = { number: n, parent_hash: parent, state_root: st.root, extrinsics_root: t.root, digest_logs: [] };
+    const block = { number: n, parent_hash: parent, state_root: st.root, extrinsics_root: t.root, digest_logs: [...(spec.envUpdated?.[n] ? ["0x08"] : [])] };
     const hash = headerHash(block);
     blocks.set(n, { block, hash, nodes: st.nodes, body, trie: t, specVersion: spec.specVersion?.[n] ?? 1014042 });
     parent = hash;
@@ -102,6 +114,7 @@ export function chainRpc(chain, ctl = {}) {
       case "state_getReadProof": {
         const b = chain.byHash.get(params?.[1]);
         if (!b || ctl.noState?.includes(b.block.number)) return fail("State already discarded");
+        if (ctl.prunedCode?.includes(b.block.number) && (params[0] ?? []).includes(CODE_KEY)) return fail("State already discarded for block");
         return ok({ at: params[1], proof: b.nodes });
       }
       case "state_getRuntimeVersion": return ok({ specName: "synthetic", specVersion: chain.byHash.get(params?.[0])?.specVersion ?? 1, stateVersion: 1 });

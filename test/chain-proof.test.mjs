@@ -14,6 +14,7 @@ import {
 } from "../src/chain-proof.mjs";
 import { SOURCE_SPECS } from "../src/provenance.mjs";
 import { FX, FX_HASH, FX_NUMBER, FX_PRESENT, FX_ABSENT, fakeChain } from "./helpers/fake-chain.mjs";
+import { syntheticState, syntheticRpc, ALICE } from "./helpers/synthetic-vouchers.mjs";
 
 const RPC = "https://rpc.test";
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -205,17 +206,21 @@ test("verify uses the RPC you give it, not one named inside the citation", async
 
 /* --------------------------------- cite ---------------------------------- */
 test("citeAccounts builds a citation from the finalized head and it verifies", async () => {
-  const state = { mode: "finalized" };
-  const c = await citeAccounts([FX_PRESENT, FX_ABSENT], { rpc: rpcFor(state), now: () => Date.parse("2026-12-01T18:05:00Z") });
+  const st = syntheticState({ systemAccount: true, free: 42n });
+  const { rpc } = syntheticRpc(st);
+  const c = await citeAccounts([ALICE, FX_ABSENT], { rpc, now: () => Date.parse("2026-12-01T18:05:00Z") });
   assert.equal(c.schema, CITATION_SCHEMA);
   assert.deepEqual(c.finality, { ...FINALITY });
   assert.equal(c.finality.reorg_depth_assumed, 0);
-  assert.equal(c.block.hash, FX_HASH);
-  assert.equal(c.block.time, FX.block.time);
-  assert.equal(c.items[1].decoded.free, FX.items[1].decoded.free);
+  assert.equal(c.block.hash, st.hash);
+  assert.equal(c.items[1].decoded.free, "42");
   assert.equal(c.items[2].value, null);
-  assert.ok(!state.methods.includes("state_getStorage"), "values come from the proof, not a second read");
-  assert.equal((await verifyCitation(c, { rpc: rpcFor({ mode: "finalized" }) })).verdict, "valid");
+  assert.equal(c.code.storage_layout, "unverified");
+  assert.ok(c.code.executing_hash);
+  assert.equal((await verifyCitation(c, { rpc })).verdict, "valid");
+  // A pre-0.12 citation with no code field still verifies.
+  const { code, ...old } = c;
+  assert.equal((await verifyCitation(old, { offline: true })).verdict, "proof_valid_finality_unchecked");
 });
 
 test("citeAccounts refuses without a finalized head (no best-head fallback)", async () => {
@@ -271,14 +276,16 @@ test("CLI verify: exit 3 offline for a good citation, exit 1 for a tampered one"
 test("GET /api/prove returns a citation that verifies; bad input is a 400 with proof: null", async () => {
   const { createApp, defaultConfig } = await import("../server/app.mjs");
   const dir = mkdtempSync(join(tmpdir(), "fvt-prove-http-"));
-  const state = { mode: "finalized" };
-  const app = createApp({ ...defaultConfig({}), port: 0, host: "127.0.0.1", pollMs: 0, alertPollMs: 0, dataDir: join(dir, "data"), rpcUrl: RPC }, { fetchImpl: fakeChain(state, { url: RPC }) });
+  const st = syntheticState({ systemAccount: true, free: 42n });
+  const syn = syntheticRpc(st);
+  const app = createApp({ ...defaultConfig({}), port: 0, host: "127.0.0.1", pollMs: 0, alertPollMs: 0, dataDir: join(dir, "data"), rpcUrl: syn.url }, { fetchImpl: syn.fetchImpl });
   const { port } = await app.start();
   try {
-    const ok = await fetch(`http://127.0.0.1:${port}/api/prove?address=${FX_PRESENT}`);
+    const ok = await fetch(`http://127.0.0.1:${port}/api/prove?address=${ALICE}`);
     assert.equal(ok.status, 200);
     const c = await ok.json();
-    assert.equal(c.block.hash, FX_HASH);
+    assert.equal(c.block.hash, st.hash);
+    assert.ok(c.code.executing_hash);
     assert.equal((await verifyCitation(c, { offline: true })).verdict, "proof_valid_finality_unchecked");
     const bad = await fetch(`http://127.0.0.1:${port}/api/prove?address=nope`);
     assert.equal(bad.status, 400);

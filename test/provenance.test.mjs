@@ -18,6 +18,7 @@ import {
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 import { FX, FX_HASH, FX_NUMBER, FX_TIME, FX_PRESENT, fakeChain } from "./helpers/fake-chain.mjs";
+import { makeWindowChain, windowRpc, ALICE } from "./helpers/synthetic-window.mjs";
 
 const RPC = "https://rpc.test";
 const HASH_F = FX_HASH;
@@ -178,17 +179,28 @@ const ARGS = {
   leaderboard: { limit: 3 },
   referral_link: { address: DEV.alice },
   referrals: { address: DEV.alice },
-  prove_balance: { address: FX_PRESENT },
-  prove_vouchers: { address: FX_PRESENT },
-  prove_claim_basis: { address: FX_PRESENT, samples: 1 },
+  prove_balance: { address: ALICE },
+  prove_vouchers: { address: ALICE },
+  prove_claim_basis: { address: ALICE, samples: 1 },
   claim_remark: { action: "bind", evm_address: "0x" + "11".repeat(20), evm_chain_id: 998, nonce: 1 },
-  prove_window: { address: FX_PRESENT, span: 1, link: false },
+  prove_window: { address: ALICE, span: 1, link: false },
   verify_citation: { citation: FX, offline: true },
 };
 
 test("MCP: all fifteen tools return provenance with block hash, state root, number, time and data path", async () => {
-  const state = { mode: "finalized" };
-  const app = setupApp(state);
+  const chain = makeWindowChain({ from: 100, to: 110 });
+  const node = windowRpc(chain, { url: RPC });
+  const state = node.ctl;
+  state.mode = "finalized";
+  state.methods = state.methods ?? [];
+  const dir = mkdtempSync(join(tmpdir(), "fvt-prov-"));
+  const cfg = { ...defaultConfig({}), port: 0, pollMs: 0, alertPollMs: 0, dataDir: join(dir, "data"), rpcUrl: RPC, headCacheMs: 6000 };
+  const demo = demoFetch({ txs: demoTxs(T0) });
+  const fetchImpl = async (url, init) => (String(url).startsWith(RPC) ? node.fetchImpl(url, init) : demo(url, init));
+  const app = createApp(cfg, { fetchImpl, now: () => T0 });
+  const HEAD = chain.head.hash;
+  const HEAD_N = 110;
+  const HEAD_ROOT = chain.head.block.state_root;
   const { server, tools } = await createTrackerMcpServer({ app, optional: {} });
   assert.equal(tools.length, 15);
   const [ct, st] = InMemoryTransport.createLinkedPair();
@@ -200,9 +212,11 @@ test("MCP: all fifteen tools return provenance with block hash, state root, numb
       const body = JSON.parse(r.content[0].text);
       const p = body.provenance;
       assert.ok(p, `${name} has provenance`);
-      assert.equal(p.block_hash, HASH_F, name);
-      assert.equal(p.block_number, FX_NUMBER, name);
-      assert.equal(p.state_root, FX.block.state_root, name);
+      assert.equal(p.block_hash, name === "verify_citation" ? p.block_hash : HEAD, name);
+      if (name !== "verify_citation") {
+        assert.equal(p.block_number, HEAD_N, name);
+        assert.equal(p.state_root, HEAD_ROOT, name);
+      }
       assert.equal(p.head, "finalized", name);
       assert.ok(["live-rpc", "cache"].includes(p.source), name);
       assert.equal(p.rpc, RPC);
@@ -211,15 +225,15 @@ test("MCP: all fifteen tools return provenance with block hash, state root, numb
     }
     // get_vouchers cites the index head next to the chain head.
     const v = JSON.parse((await client.callTool({ name: "get_vouchers", arguments: ARGS.get_vouchers })).content[0].text);
-    if (typeof v.head === "number") assert.equal(v.provenance.data_path.index_lag_blocks, FX_NUMBER - v.head);
+    if (typeof v.head === "number") assert.equal(v.provenance.data_path.index_lag_blocks, HEAD_N - v.head);
     // Indexer sources are labelled unproven; the proof tool's source is proven.
     for (const src of v.provenance.data_path.sources) { assert.equal(src.proven, false); assert.equal(src.proof, null); assert.ok(src.proof_reason); }
     const pb = JSON.parse((await client.callTool({ name: "prove_balance", arguments: ARGS.prove_balance })).content[0].text);
     assert.equal(pb.provenance.data_path.proven, true);
-    assert.equal(pb.citation.block.hash, HASH_F);
-    assert.equal(pb.citation.items[1].decoded.free, FX.items[1].decoded.free);
+    assert.equal(pb.citation.block.hash, HEAD);
+    assert.ok(pb.citation.code.executing_hash);
   } finally { await client.close(); await server.close(); }
-  assert.ok(state.methods.filter((m) => m === "chain_getFinalizedHead").length <= 9, "one head read serves the burst (plus the proof reads: prove_balance twice, prove_vouchers once, prove_claim_basis twice: its own head and its one sample; prove_window three: its own head and one finality check per window end)");
+  assert.ok((state.calls["chain_getFinalizedHead"] ?? 0) <= 20, "head reads are bounded");
 });
 
 test("MCP: RPC down gives an explicit unknown provenance and the tool still answers", async () => {

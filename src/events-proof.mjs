@@ -450,6 +450,81 @@ export function executingRuntimes({ raws, A, headers, nodeRuntimeByNumber = new 
 export const CODE_KEY = "0x3a636f6465"; // b":code"
 export const CODE_MODES = Object.freeze(["digest", "every_block"]);
 
+/** "known_release" if this :code hash is one the storage decoders were checked against, else "unverified". */
+export const storageLayout = (codeHash) =>
+  (codeHash && Object.values(KNOWN_CODE_HASHES).includes(codeHash) ? "known_release" : "unverified");
+
+/**
+ * The :code that wrote the storage in `block`'s state, and the :code now stored there.
+ * Both are proven against a state_root. On a set_code block (digest 0x08) they differ:
+ * the values were written by the parent's :code, while this state's trie already holds
+ * the new :code. `parent` is then required ({ block, proof }); without it this throws
+ * (fail closed: the executing layout is not this state's :code).
+ */
+export function executingCodePin({ block, proof, parent = null }) {
+  const at = codeHashAt(block, proof);
+  const digest = headerSignalsRuntimeEnvironmentUpdate(block);
+  if (!digest) {
+    return {
+      hash: at.code_hash,
+      executing_hash: at.code_hash,
+      set_code_block: false,
+      storage_layout: storageLayout(at.code_hash),
+      hashed_value: at.hashed_value,
+    };
+  }
+  if (!parent?.block || !parent?.proof) {
+    throw new ProofError("this block's header signals a runtime environment update, so the executing :code is in the parent state, which was not proven; cannot pin the storage layout", "incomplete_proof");
+  }
+  const p = codeHashAt(parent.block, parent.proof);
+  return {
+    hash: at.code_hash,
+    executing_hash: p.code_hash,
+    set_code_block: true,
+    storage_layout: storageLayout(p.code_hash),
+    hashed_value: at.hashed_value,
+    parent: { block_hash: parent.block.hash, number: parent.block.number, code_hash: p.code_hash },
+  };
+}
+
+/** The citation `code` object: compact proofs plus the pin. `parent` is optional. */
+export function citeCodePin({ block, nodes, parent = null }) {
+  const compact = compactCodeProof(block, nodes);
+  let parentCompact = null;
+  if (parent) parentCompact = compactCodeProof(parent.block, parent.nodes);
+  const pin = executingCodePin({
+    block, proof: compact.proof,
+    parent: parentCompact ? { block: parent.block, proof: parentCompact.proof } : null,
+  });
+  return {
+    ...pin,
+    proof: compact.proof,
+    ...(parentCompact ? { parent: { ...pin.parent, proof: parentCompact.proof } } : {}),
+  };
+}
+
+/**
+ * Re-checks a cited `code` object against `block` (must already hash to block.hash).
+ * Throws ProofError when the proof does not pin the recorded hashes.
+ * Returns the recomputed pin (storage_layout is recomputed here, never taken from the citation).
+ */
+export function verifyCodePin(block, code) {
+  if (!code || typeof code !== "object" || !Array.isArray(code.proof)) throw new ProofError("code pin is missing a proof", "bad_proof");
+  const digest = headerSignalsRuntimeEnvironmentUpdate(block);
+  let parent = null;
+  if (digest) {
+    const p = code.parent;
+    if (!p || !Array.isArray(p.proof) || p.block_hash == null || p.state_root == null)
+      throw new ProofError("this block's header signals a runtime environment update, so the executing :code is in the parent state, which was not proven; cannot pin the storage layout", "incomplete_proof");
+    parent = { block: { hash: p.block_hash, number: p.number, state_root: p.state_root }, proof: p.proof };
+  }
+  const pin = executingCodePin({ block, proof: code.proof, parent });
+  if (code.hash && pin.hash !== String(code.hash).toLowerCase()) throw new ProofError(`cited :code hash is ${code.hash}, the proof gives ${pin.hash}`, "bad_proof");
+  if (code.executing_hash && pin.executing_hash !== String(code.executing_hash).toLowerCase()) throw new ProofError(`cited executing :code hash is ${code.executing_hash}, the proof gives ${pin.executing_hash}`, "bad_proof");
+  return pin;
+}
+
+
 /** Checks a :code read proof against `block.state_root`; returns blake2_256(:code). Throws ProofError. */
 export function codeHashAt(block, proof) {
   const db = proofDb(proof, { skipOversize: true });

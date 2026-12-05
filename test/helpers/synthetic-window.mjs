@@ -67,6 +67,10 @@ export function makeWindowChain(spec = {}) {
     }
     entries.push([keys.account(INSTR.agent, ALICE_ID), encode.assetAccount({ balance: latest(spec.balance, n, 10n * E) })]);
     entries.push([keys.account(INSTR.agent, BOB_ID), encode.assetAccount({ balance: 5n * E })]);
+    if (spec.wideAccount?.[n]) {
+      const i = entries.findIndex(([k]) => k === keys.account(INSTR.agent, ALICE_ID));
+      if (i >= 0) entries[i][1] = Buffer.concat([entries[i][1], Buffer.from([0xff])]);
+    }
     const hold = latest(spec.hold, n, 0n);
     if (hold) entries.push([keys.onHold(INSTR.agent, ALICE_ID), encode.u128(hold)]);
     if (!spec.aliceMissing?.[n]) entries.push([systemAccountKey(ALICE_ID), accountInfo({ nonce: latest(spec.nonce, n, 3) })]);

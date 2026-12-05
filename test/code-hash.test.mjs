@@ -184,11 +184,11 @@ test("swap at the very last block of the window: recorded as spec-unobserved, no
   assert.equal(v.verdict, "valid", JSON.stringify(failed(v)));
 });
 
-test("swap at the window START (digest at A): the grandparent is outside the window, so block A+1 fails closed; start one block earlier", async () => {
-  const { c } = await cite({ from: 100, to: 106, envUpdated: { 100: true }, code: { 100: "swapped" }, metaByCode: { swapped: { ledgerIssuedIndex: 9 } } });
-  const m = c.result.events.missing.find((x) => x.block === 101);
-  assert.match(m.reason, /unchanged/);
-  assert.equal(c.result.events.verdict, "incomplete_proof");
+test("swap at the window START (digest at A): the parent state is outside the window, so the cite is refused; start one block earlier", async () => {
+  await assert.rejects(
+    cite({ from: 100, to: 106, envUpdated: { 100: true }, code: { 100: "swapped" }, metaByCode: { swapped: { ledgerIssuedIndex: 9 } } }),
+    /parent|executing :code|layout is not pinned/,
+  );
   const early = await cite({ from: 99, to: 106, envUpdated: { 100: true }, code: { 100: "swapped" }, metaByCode: { swapped: { ledgerIssuedIndex: 9 } } });
   assert.equal(early.c.result.events.verdict, "complete_empty", JSON.stringify(early.c.result.events.missing));
   assert.equal(early.c.result.events.code.swaps[0].kind, "silent_code_swap");
@@ -337,7 +337,7 @@ test("only finalized state is read: a window above the finalized head (the swap 
   const ok = await citeWindow(ALICE, { rpc: node.rpc, from: 100, events: true });
   assert.equal(ok.result.to.number, 104, "defaults to the finalized head: the swap at 105 is not in the window yet");
   assert.deepEqual(ok.result.events.code.swaps, []);
-  assert.equal(node.ctl.codeReads, 1, "one :code read at the window start; nothing read above the finalized head");
+  assert.equal(node.ctl.codeReads, 2, "reads at the window-start and window-end snapshots only; nothing above the finalized head");
 });
 
 /* ----------------------------------- pruned state ----------------------------------- */
@@ -354,11 +354,8 @@ test("pruned state: a :code read the node cannot serve is named, the blocks that
   const off = await verifyWindow(c, { offline: true, metadata: [syntheticMetadata()] });
   assert.equal(off.verdict, "proof_valid_finality_unchecked", JSON.stringify(failed(off)));
   assert.deepEqual(off.result, c.result);
-  // Window start pruned: the blocks before the next :code read cannot be pinned.
-  const all = await cite(SWAP, { retries: 0 }, { pruned: { 100: true } });
-  assert.equal(all.c.result.events.verdict, "incomplete_proof");
-  // Blocks 101..106 cannot be pinned (nothing is known before the digest block's own read); 107 and 108 can.
-  assert.deepEqual(all.c.result.events.missing.map((m) => m.block), [101, 102, 103, 104, 105, 106]);
+  // Window-start snapshot pruned: storage layout at A cannot be pinned, so the cite is refused.
+  await assert.rejects(cite(SWAP, { retries: 0 }, { pruned: { 100: true } }), /layout is not pinned|:code at #100/);
 });
 
 test("pruned metadata at the pin (code proven, metadata not servable): the blocks are named, verify online is metadata_unavailable (retry), offline with the supplied metadata is fine", async () => {

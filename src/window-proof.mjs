@@ -68,6 +68,7 @@ import {
   EVENT_PROOF_KEYS, SYSTEM_EVENTS_KEY, SYSTEM_EVENT_COUNT_KEY, MAX_EVENT_BLOCKS, KNOWN_METADATA,
   eventsProofAt, blockEvents, foldEvents, executingRuntimes,
   CODE_KEY, CODE_MODES, KNOWN_CODE_HASHES, compactCodeProof, codeHashAt, codeReadPlan, codeByHeight, detectCodeSwaps, lruByHeight,
+  citeCodePin, verifyCodePin, storageLayout, headerSignalsRuntimeEnvironmentUpdate, executingCodePin,
 } from "./events-proof.mjs";
 import { parseMetadata, metadataHash } from "./scale-metadata.mjs";
 
@@ -237,6 +238,35 @@ export function foldWindow({ snapshots, headers, extrinsics = [], events = null 
     if (!sameJson(ia, ib)) throw new WindowError(`the voucher instrument set differs between #${A.number} and #${s.number}`, "instruments_uniform");
   }
 
+  // Executing :code at snapshots (0.12.0). All or nothing: a mix of pinned and
+  // unpinned states cannot be folded. Same-spec hash changes are silent swaps.
+  const withCode = snaps.filter((x) => x.executing_hash);
+  if (withCode.length && withCode.length !== snaps.length) {
+    throw new WindowError("some snapshots have a proven :code hash and others do not; cannot fold a mixed set", "code");
+  }
+  const codeSwaps = [];
+  if (withCode.length) {
+    for (let i = 1; i < snaps.length; i++) {
+      const p = snaps[i - 1], q = snaps[i];
+      if (p.executing_hash !== q.executing_hash) {
+        codeSwaps.push({
+          between: [p.number, q.number],
+          kind: "silent_code_swap",
+          old_code_hash: p.executing_hash,
+          new_code_hash: q.executing_hash,
+          spec: p.runtime ? `${p.runtime.spec_name}/${p.runtime.spec_version}` : null,
+        });
+      }
+    }
+  }
+  const codeResult = withCode.length ? {
+    proven: true,
+    executing_hashes: [...new Set(snaps.map((x) => x.executing_hash))].sort(),
+    storage_layout: snaps.every((x) => x.storage_layout === "known_release") ? "known_release" : "unverified",
+    swaps: codeSwaps,
+    snapshots: snaps.map((x) => ({ number: x.number, hash: x.hash, executing_hash: x.executing_hash, set_code_block: !!x.set_code_block, storage_layout: x.storage_layout })),
+  } : null;
+
   const every = linked && snaps.length === B.number - A.number + 1;
   const findings = [];
   // Pending credits naming the account, at every proven block.
@@ -289,11 +319,15 @@ export function foldWindow({ snapshots, headers, extrinsics = [], events = null 
     try { ev = foldEvents({ blocks: events.blocks, linked, A, B, pins: events.pins ?? [], code: events.code ?? null }); }
     catch (e) { throw new WindowError(e.message, e.check ?? "events"); }
   }
-  if (ev) return finishEvents({ A, B, snaps, every, linked, findings, signed, delta, exs, reset, voucherTouched, claimRemarks, ev });
+  if (ev) return finishEvents({ A, B, snaps, every, linked, findings, signed, delta, exs, reset, voucherTouched, claimRemarks, ev, code: codeResult });
 
   const open = [];
   if (!every) open.push("transients: only the proven blocks are covered; a credit or balance change that came and went between them is not ruled out (use every_block)");
   if (!signed.complete) open.push(reset ? "remarks: the account nonce went down (reaped and recreated), so signed extrinsics in the window cannot be counted" : `remarks: ${delta - exs.length} signed extrinsic(s) from the account in the window are not in the proof; any of them could be a FLOPCLAIM remark`);
+  if (codeResult) {
+    for (const w of codeResult.swaps) open.push(`code: silent code swap between #${w.between[0]} and #${w.between[1]} (${w.old_code_hash.slice(0, 12)}.. -> ${w.new_code_hash.slice(0, 12)}..)${w.spec ? `, spec ${w.spec} unchanged` : ""}`);
+    if (codeResult.storage_layout !== "known_release") open.push("code: the runtime code at a proven state is not a release the tracker's storage decoders were checked against; Assets / Ledger / System::Account layouts are not verified");
+  }
   open.push("intra-block: a credit created and settled inside one block's execution never appears in a state root (needs per-block System::Events proofs; not in 0.10.0)");
   open.push("finality: taken from the RPC node(s), not a checked AlephBFT justification");
 
@@ -319,12 +353,13 @@ export function foldWindow({ snapshots, headers, extrinsics = [], events = null 
     },
     signed_extrinsics: { nonce_from: A.account.nonce, nonce_to: B.account.nonce, ...signed, claim_remarks: claimRemarks },
     findings,
+    ...(codeResult ? { code: codeResult } : {}),
     open,
   };
 }
 
 /** The window result when per-block events are present (schema @2). */
-function finishEvents({ A, B, snaps, every, linked, findings, signed, delta, exs, reset, voucherTouched, claimRemarks, ev }) {
+function finishEvents({ A, B, snaps, every, linked, findings, signed, delta, exs, reset, voucherTouched, claimRemarks, ev, code = null }) {
   const open = [];
   if (ev.missing.length) {
     const names = ev.missing.slice(0, 8).map((m) => `#${m.block}`).join(", ");
@@ -335,6 +370,10 @@ function finishEvents({ A, B, snaps, every, linked, findings, signed, delta, exs
   if (ev.unreconciled_legs.length) open.push(`events: the voucher balance moved by a different amount than the events add up to (${ev.unreconciled_legs.join(", ")}); a state change without a matching event`);
   if (!signed.complete) open.push(reset ? "remarks: the account nonce went down (reaped and recreated), so signed extrinsics in the window cannot be counted" : `remarks: ${delta - exs.length} signed extrinsic(s) from the account in the window are not in the proof; any of them could be a FLOPCLAIM remark (plain system.remark emits no event)`);
   if (ev.ledger_hold_events_unattributed > 0) open.push(`events: ${ev.ledger_hold_events_unattributed} Ledger hold event(s) (Reserved/Increased/Exited) are keyed by hold id only; they count for this account only through Holder events naming it`);
+  if (code) {
+    for (const w of code.swaps) open.push(`code: silent code swap between #${w.between[0]} and #${w.between[1]} (${w.old_code_hash.slice(0, 12)}.. -> ${w.new_code_hash.slice(0, 12)}..)${w.spec ? `, spec ${w.spec} unchanged` : ""}`);
+    if (code.storage_layout !== "known_release") open.push("code: the runtime code at a proven state is not a release the tracker's storage decoders were checked against; Assets / Ledger / System::Account layouts are not verified");
+  }
   open.push("events: what the runtime emits; a storage write with no event is caught only by the balance reconciliation at the window ends");
   if (ev.code) {
     for (const w of ev.code.swaps.filter((x) => x.kind === "silent_code_swap" || x.kind === "undeclared_code_change" || x.kind === "code_swap_spec_unobserved")) {
@@ -374,6 +413,7 @@ function finishEvents({ A, B, snaps, every, linked, findings, signed, delta, exs
     signed_extrinsics: { nonce_from: A.account.nonce, nonce_to: B.account.nonce, ...signed, claim_remarks: claimRemarks },
     events: ev,
     findings,
+    ...(code ? { code } : {}),
     open,
   };
 }
@@ -501,6 +541,8 @@ export async function citeWindow(address, {
     });
   }
 
+  const codeCite = await pinCodesForSnapshots({ rpc, snapshots, headers, retries });
+
   // Signed extrinsics from the account.
   const window = new Set(headers.map((h) => h.hash));
   const proven = [], rejected = [], extraHeaders = [];
@@ -568,6 +610,7 @@ export async function citeWindow(address, {
     extrinsics: proven,
     extrinsic_hints_rejected: rejected,
     ...(evCite ? { events: evCite } : {}),
+    code: codeCite,
     result,
     sources,
     read_at: new Date(now()).toISOString(),
@@ -750,6 +793,56 @@ async function citeEvents({ rpc, others, headers, A, retries, batch, accountId, 
 const MAX_CODE_PINS = 4;
 const CODE_CACHE = new Map(); // "<rpc url>|<block hash>" -> { code_hash, proof } (a finalized block's state never changes)
 /** One :code storage proof at a header, compacted (the multi-megabyte value dropped). Cached per node and block. */
+
+function attachSnapshotCode(s, pin) {
+  s.code_hash = pin.hash;
+  s.executing_hash = pin.executing_hash;
+  s.set_code_block = !!pin.set_code_block;
+  s.storage_layout = pin.storage_layout;
+}
+
+/** Proves :code at each snapshot; on a set_code snapshot also at the parent. Throws if a read fails. */
+async function pinCodesForSnapshots({ rpc, snapshots, headers, retries }) {
+  const byHash = new Map(headers.map((h) => [h.hash, h]));
+  const proofs = [];
+  for (const s of snapshots) {
+    const h = byHash.get(s.hash);
+    if (!h) throw new Error(`no header for snapshot #${s.number}`);
+    let r;
+    try { r = await readCodeAt(rpc, h, retries); }
+    catch (e) { throw new Error(`:code at #${h.number} could not be proven (${e.message}); refusing to cite storage whose layout is not pinned`); }
+    let pin, rec;
+    if (headerSignalsRuntimeEnvironmentUpdate(h)) {
+      let pblock = byHash.get(h.parent_hash);
+      if (!pblock) {
+        const raw = await rpc.call("chain_getHeader", [h.parent_hash]);
+        if (!raw) throw new Error(`this block's header signals a runtime environment update, but the node has no header for its parent ${h.parent_hash}; cannot pin the executing :code`);
+        pblock = { hash: h.parent_hash, ...blockFromRpcHeader(raw) };
+        if (headerHash(pblock) !== h.parent_hash) throw new Error("the parent header does not hash to this block's parent_hash; refusing to cite it");
+      }
+      let pr;
+      try { pr = await readCodeAt(rpc, pblock, retries); }
+      catch (e) { throw new Error(`executing :code is in the parent state #${pblock.number}, which could not be proven (${e.message}); refusing to cite a layout we cannot pin`); }
+      pin = executingCodePin({ block: h, proof: r.proof, parent: { block: pblock, proof: pr.proof } });
+      rec = {
+        block_hash: h.hash, proof: r.proof, hash: pin.hash, executing_hash: pin.executing_hash,
+        parent: {
+          block_hash: pblock.hash, number: pblock.number, parent_hash: pblock.parent_hash,
+          state_root: pblock.state_root, extrinsics_root: pblock.extrinsics_root, digest_logs: pblock.digest_logs,
+          proof: pr.proof, code_hash: pin.executing_hash,
+        },
+      };
+    } else {
+      pin = executingCodePin({ block: h, proof: r.proof });
+      rec = { block_hash: h.hash, proof: r.proof, hash: pin.hash, executing_hash: pin.executing_hash };
+    }
+    attachSnapshotCode(s, pin);
+    proofs.push(rec);
+  }
+  proofs.sort((a, b) => (a.block_hash < b.block_hash ? -1 : 1));
+  return { proofs };
+}
+
 async function readCodeAt(rpc, h, retries) {
   const key = `${rpc.rpcUrl ?? ""}|${h.hash}`;
   const hit = CODE_CACHE.get(key);
@@ -780,6 +873,9 @@ function shapeError(c) {
   if (!Array.isArray(c.headers) || c.headers.length < 2 || c.headers.length > MAX_LINKED_BLOCKS + MAX_EXTRINSIC_HINTS) return "headers must be an array of 2 or more block headers";
   if (!Array.isArray(c.anchors) || c.anchors.length < 2 || c.anchors.length > MAX_DENSE_BLOCKS) return `anchors must hold 2 to ${MAX_DENSE_BLOCKS} proven blocks`;
   if (c.extrinsics !== undefined && (!Array.isArray(c.extrinsics) || c.extrinsics.length > MAX_EXTRINSIC_HINTS)) return `extrinsics must be an array of at most ${MAX_EXTRINSIC_HINTS}`;
+  if (c.code !== undefined) {
+    if (!c.code || typeof c.code !== "object" || !Array.isArray(c.code.proofs)) return "code must be an object with a proofs array";
+  }
   if (!c.result || typeof c.result !== "object") return "missing result";
   return null;
 }
@@ -841,6 +937,40 @@ export async function verifyWindow(c, { rpcs = [], offline = false, requireSourc
     catch (e) { check(`anchors[${i}]: proof`, false, `#${h.number}: ${e.code ? `${e.code}: ` : ""}${e.message}`); return done("invalid"); }
   }
   check("anchors: range and point proofs", true, `${snapshots.length} state root(s): Ledger::Credits and Ledger::Instruments proven complete, account entries proven`);
+
+  // 2a. Executing :code at each snapshot (0.12.0). Optional on pre-0.12 citations.
+  if (c.code !== undefined) {
+    const cd = c.code;
+    const uniq = [...new Map(snapshots.map((x) => [x.hash, x])).values()];
+    const shapeOk = cd && typeof cd === "object" && Array.isArray(cd.proofs) && cd.proofs.length === uniq.length;
+    if (!check("code: shape", shapeOk, shapeOk ? null : "code.proofs must cover every snapshot")) return done("invalid");
+    const seen = new Set();
+    for (const [i, p] of cd.proofs.entries()) {
+      const h = byHash.get(String(p?.block_hash ?? "").toLowerCase());
+      const snap = uniq.find((x) => x.hash === h?.hash);
+      if (!check(`code[${i}]: header`, !!h && !!snap, h ? (snap ? null : "no snapshot at this block") : "a :code proof names a block with no header in the proof")) return done("invalid");
+      if (!check(`code[${i}]: distinct`, !seen.has(h.hash), "two :code proofs for one block")) return done("invalid");
+      seen.add(h.hash);
+      if (p.parent) {
+        const ph = p.parent;
+        const fieldsOk = HASH_RE.test(String(ph.block_hash)) && HASH_RE.test(String(ph.state_root)) && HASH_RE.test(String(ph.parent_hash)) && HASH_RE.test(String(ph.extrinsics_root)) && Array.isArray(ph.digest_logs) && Number.isSafeInteger(ph.number);
+        if (!check(`code[${i}]: parent header`, fieldsOk, fieldsOk ? null : "code.parent is missing header fields")) return done("invalid");
+        const parentBlk = { hash: ph.block_hash, number: ph.number, parent_hash: ph.parent_hash, state_root: ph.state_root, extrinsics_root: ph.extrinsics_root, digest_logs: ph.digest_logs };
+        let hh; try { hh = headerHash(parentBlk); } catch (e) { hh = `error: ${e.message}`; }
+        if (!check(`code[${i}]: parent header hash`, hh === ph.block_hash && ph.block_hash === h.parent_hash, hh === ph.block_hash ? null : `parent header fields hash to ${hh}`)) return done("invalid");
+      }
+      let pin;
+      try { pin = verifyCodePin(h, { hash: p.hash, executing_hash: p.executing_hash, proof: p.proof, parent: p.parent }); }
+      catch (e) { check(`code[${i}]: proof`, false, `#${h.number}: ${e.message}`); return done("invalid"); }
+      attachSnapshotCode(snap, pin);
+    }
+    for (const s of snapshots) {
+      const u = uniq.find((x) => x.hash === s.hash);
+      if (u?.executing_hash && !s.executing_hash) attachSnapshotCode(s, { hash: u.code_hash, executing_hash: u.executing_hash, set_code_block: u.set_code_block, storage_layout: u.storage_layout });
+    }
+    if (!check("code: coverage", snapshots.every((x) => x.executing_hash), "every snapshot must have a proven executing :code hash")) return done("invalid");
+    check("code: storage proofs", true, `${snapshots.length} snapshot(s): executing :code hash proven against each state_root`);
+  }
 
   // 2b. Events (window-proof@2): one System::Events proof per block, metadata pinned per spec version.
   let evFold = null;

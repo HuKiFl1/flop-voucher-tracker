@@ -5,10 +5,11 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { toHex } from "../../src/hashing.mjs";
-import { headerHash, TIMESTAMP_NOW_KEY, createRpc } from "../../src/chain-proof.mjs";
+import { headerHash, TIMESTAMP_NOW_KEY, createRpc, systemAccountKey } from "../../src/chain-proof.mjs";
 import { keys, encode, LEGS } from "../../src/voucher-proof.mjs";
 import { accountId32ToSs58 } from "../../src/ss58.mjs";
 import { buildTrie } from "./synthetic-trie.mjs";
+import { CODE_KEY } from "../../src/events-proof.mjs";
 
 const h = (s) => "0x" + createHash("sha256").update(s).digest("hex");
 export const SYN_GENESIS = h("synthetic-genesis");
@@ -41,6 +42,10 @@ export function credits(genesis = SYN_GENESIS) {
  *   creditNames        which credits exist in state (default all six)
  *   instrumentCount    value stored in CounterForInstruments (default 3)
  *   onHold             Alice's agent hold in units (default 0, i.e. absent)
+ *   code               label of the :code in this state (default "code-spec-1014042")
+ *   noCode             omit the :code key
+ *   wideAccount        store Assets::Account with trailing bytes (layout change)
+ *   systemAccount      include System::Account for Alice (80-byte AccountInfo)
  */
 export function syntheticState(opts = {}) {
   const g = opts.instrumentGenesis ?? SYN_GENESIS;
@@ -60,6 +65,21 @@ export function syntheticState(opts = {}) {
   entries.push([keys.account(INSTR.agent, BOB_ID), encode.assetAccount({ balance: 988n * E - 345n })]);
   if (opts.onHold) entries.push([keys.onHold(INSTR.agent, ALICE_ID), encode.u128(opts.onHold)]);
   for (const n of names) entries.push([keys.credit(cs[n].id), encode.credit(cs[n].v)]);
+  if (!opts.noCode) {
+    const label = opts.code ?? "code-spec-1014042";
+    entries.push([CODE_KEY, Buffer.from(`synthetic runtime code :: ${label} :: `.padEnd(64, "x"))]);
+  }
+  if (opts.wideAccount) {
+    const i = entries.findIndex(([k]) => k === keys.account(INSTR.agent, ALICE_ID));
+    if (i >= 0) entries[i][1] = Buffer.concat([entries[i][1], Buffer.from([0xff])]);
+  }
+  if (opts.systemAccount) {
+    const b = Buffer.alloc(80);
+    b.writeUInt32LE(opts.nonce ?? 3, 0); b.writeUInt32LE(1, 8);
+    const free = BigInt(opts.free ?? 0);
+    b.writeBigUInt64LE(free & ((1n << 64n) - 1n), 16);
+    entries.push([systemAccountKey(ALICE_ID), b]);
+  }
   const { root, nodes } = buildTrie(entries);
   const block = { number: 1000, parent_hash: h("parent"), state_root: root, extrinsics_root: h("extrinsics"), digest_logs: [] };
   return { block, hash: headerHash(block), nodes, credits: cs, entries };
@@ -91,7 +111,10 @@ export function syntheticRpc(st, ctl = {}) {
         return ok(null);
       case "chain_getBlockHash":
         return ok(params?.[0] === 0 ? (ctl.genesis ?? SYN_GENESIS) : (ctl.canonical ?? st.hash));
-      case "state_getReadProof": return ok({ at: params?.[1], proof: st.nodes });
+      case "state_getReadProof": {
+        if (ctl.prunedCode && (params?.[0] ?? []).includes(CODE_KEY)) return fail;
+        return ok({ at: params?.[1], proof: st.nodes });
+      }
       case "state_getStorage": {
         const e = st.entries.find(([k]) => k === params?.[0]);
         return ok(e ? toHex(e[1]) : null);

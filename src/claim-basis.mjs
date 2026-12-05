@@ -116,6 +116,30 @@ export function foldBasis(samples) {
     const a = Object.keys(s.legs).sort(), b = Object.keys(first.legs).sort();
     if (!sameJson(a, b) || a.some((l) => s.legs[l].instrument !== first.legs[l].instrument)) throw new BasisError("the voucher instrument set differs between samples", "instruments_uniform");
   }
+  const withCode = list.filter((s) => s.executing_hash);
+  if (withCode.length && withCode.length !== list.length) throw new BasisError("some samples have a proven :code hash and others do not; cannot fold a mixed set", "code");
+  const codeSwaps = [];
+  if (withCode.length) {
+    for (let i = 1; i < list.length; i++) {
+      const p = list[i - 1], q = list[i];
+      if (p.executing_hash !== q.executing_hash) {
+        codeSwaps.push({
+          between: [p.number, q.number],
+          kind: "silent_code_swap",
+          old_code_hash: p.executing_hash,
+          new_code_hash: q.executing_hash,
+          spec_version: p.spec_version,
+        });
+      }
+    }
+  }
+  const code = withCode.length ? {
+    proven: true,
+    executing_hashes: [...new Set(list.map((s) => s.executing_hash))].sort(),
+    storage_layout: list.every((s) => s.storage_layout === "known_release") ? "known_release" : "unverified",
+    swaps: codeSwaps,
+  } : null;
+
   for (let i = 1; i < list.length; i++) {
     const [p, q] = [list[i - 1].time, list[i].time];
     if (p != null && q != null && !(Date.parse(q) > Date.parse(p))) throw new BasisError(`block time does not increase from #${list[i - 1].number} to #${list[i].number}`, "time_increases");
@@ -148,6 +172,7 @@ export function foldBasis(samples) {
       spec_version: first.spec_version,
     },
     legs,
+    ...(code ? { code } : {}),
     sizing: {
       leg: "agent",
       basis_units: agent ? agent.min_units : null,
@@ -165,7 +190,11 @@ export function foldBasis(samples) {
 function sampleFrom(c) {
   const legs = {};
   for (const [leg, v] of Object.entries(c.vouchers.legs)) legs[leg] = { instrument: v.instrument, balance: BigInt(v.balance), on_hold: BigInt(v.on_hold) };
-  return { number: c.block.number, hash: c.block.hash, time: c.block.time ?? null, spec_version: c.chain.spec_version ?? null, legs };
+  const code = c.code ?? null;
+  return {
+    number: c.block.number, hash: c.block.hash, time: c.block.time ?? null, spec_version: c.chain.spec_version ?? null, legs,
+    ...(code ? { executing_hash: code.executing_hash, storage_layout: code.storage_layout, set_code_block: !!code.set_code_block } : {}),
+  };
 }
 
 /** Binding and lien view of a set of verified remarks (order independent). */

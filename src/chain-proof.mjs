@@ -26,6 +26,7 @@
 import { Buffer } from "node:buffer";
 import { blake2_256, blake2_128Concat, twox128, fromHex, toHex } from "./hashing.mjs";
 import { decodeCompact, encodeCompact, proofDb, lookup, ProofError } from "./trie.mjs";
+import { compactCodeProof, citeCodePin, verifyCodePin, storageLayout, headerSignalsRuntimeEnvironmentUpdate } from "./events-proof.mjs";
 import { decodeSs58 } from "./ss58.mjs";
 import {
   VOUCHER_CITATION_SCHEMA, VOUCHER_KINDS, MAX_RECEIPTS, MAX_INSTRUMENTS, PREFIXES as VOUCHER_PREFIXES,
@@ -254,6 +255,7 @@ async function readAtFinalized(items, { rpc, now, schema, claim, at = null }) {
     it.decoded = r.found ? KINDS[it.kind].decode(r.value) : null;
   }
   const time = items.find((i) => i.kind === "timestamp_now")?.decoded;
+  const code = await pinCodeAt(rpc, { hash, ...block });
   return {
     schema,
     claim: claim(block.number, hash),
@@ -269,8 +271,39 @@ async function readAtFinalized(items, { rpc, now, schema, claim, at = null }) {
     read_at: new Date(now()).toISOString(),
     items,
     proof,
+    code,
   };
 }
+
+/**
+ * Proves :code at `block` (and at its parent when the header has 0x08).
+ * Throws instead of citing storage whose executing layout cannot be pinned
+ * (pruned state, missing proof, an inline runtime).
+ */
+async function pinCodeAt(rpc, block) {
+  const read = async (hash) => {
+    const rep = await rpc.call("state_getReadProof", [["0x3a636f6465"], hash]);
+    if (String(rep?.at ?? hash).toLowerCase() !== hash) throw new Error("state_getReadProof answered for a different block");
+    return rep?.proof ?? [];
+  };
+  let parent = null;
+  if (headerSignalsRuntimeEnvironmentUpdate(block)) {
+    const hdr = await rpc.call("chain_getHeader", [block.parent_hash]);
+    if (!hdr) throw new Error(`this block's header signals a runtime environment update, but the node has no header for its parent ${block.parent_hash}; cannot pin the executing :code`);
+    const pblock = { hash: block.parent_hash, ...blockFromRpcHeader(hdr) };
+    if (headerHash(pblock) !== block.parent_hash) throw new Error("the parent header does not hash to this block's parent_hash; refusing to cite it");
+    try { parent = { block: pblock, nodes: await read(block.parent_hash) }; }
+    catch (e) { throw new Error(`executing :code is in the parent state #${pblock.number}, which could not be proven (${e.message}); refusing to cite a layout we cannot pin`); }
+  }
+  try {
+    const pin = citeCodePin({ block, nodes: await read(block.hash), parent });
+    if (parent) pin.parent = { ...pin.parent, parent_hash: parent.block.parent_hash, state_root: parent.block.state_root, extrinsics_root: parent.block.extrinsics_root, digest_logs: parent.block.digest_logs };
+    return pin;
+  } catch (e) {
+    throw new Error(`:code at #${block.number} could not be proven (${e.message}); refusing to cite storage whose layout is not pinned`);
+  }
+}
+
 
 /* ------------------------------ voucher cite ------------------------------ */
 /**
@@ -421,6 +454,31 @@ export async function verifyCitation(citation, { rpc = null, offline = false } =
     if (!check("block_time", ok, ok ? null : ts ? `proven Timestamp::Now is ${ts.decoded?.iso ?? "absent"}` : "block.time given without a Timestamp::Now item")) return done("invalid", { items });
   }
 
+  // 3a. Executing :code (0.12.0). Present on new citations; a pre-0.12 citation
+  // has no `code` field and still verifies (storage layout not pinned).
+  if (citation.code !== undefined) {
+    const cd = citation.code;
+    const shapeOk = cd && typeof cd === "object" && Array.isArray(cd.proof) && typeof cd.hash === "string" && typeof cd.executing_hash === "string";
+    if (!check("code: shape", shapeOk, shapeOk ? null : "code must have proof, hash and executing_hash")) return done("invalid");
+    if (cd.parent) {
+      const p = cd.parent;
+      const fieldsOk = p && HASH_RE.test(String(p.block_hash)) && HASH_RE.test(String(p.state_root)) && HASH_RE.test(String(p.parent_hash)) && HASH_RE.test(String(p.extrinsics_root)) && Array.isArray(p.digest_logs) && Number.isSafeInteger(p.number);
+      if (!check("code: parent header", fieldsOk, fieldsOk ? null : "code.parent is missing header fields")) return done("invalid");
+      const ph = { hash: p.block_hash, number: p.number, parent_hash: p.parent_hash, state_root: p.state_root, extrinsics_root: p.extrinsics_root, digest_logs: p.digest_logs };
+      let hh; try { hh = headerHash(ph); } catch (e) { hh = `error: ${e.message}`; }
+      if (!check("code: parent header hash", hh === p.block_hash && p.block_hash === b.parent_hash, hh === p.block_hash ? (p.block_hash === b.parent_hash ? null : "parent is not this block's parent") : `parent header fields hash to ${hh}`)) return done("invalid");
+    }
+    let pin;
+    try { pin = verifyCodePin(b, cd); }
+    catch (e) { check("code: proof", false, e.message); return done("invalid"); }
+    const layout = storageLayout(pin.executing_hash);
+    if (!check("code: proof", pin.hash === String(cd.hash).toLowerCase() && pin.executing_hash === String(cd.executing_hash).toLowerCase(), `executing :code ${pin.executing_hash}`)) return done("invalid");
+    if (!check("code: storage_layout", cd.storage_layout === layout, `storage_layout is ${layout} for executing :code ${pin.executing_hash}`)) return done("invalid");
+    extraOut.code = { hash: pin.hash, executing_hash: pin.executing_hash, set_code_block: pin.set_code_block, storage_layout: layout };
+  } else {
+    check("code", true, "not proven (citation predates 0.12.0); storage layout is assumed from LastRuntimeUpgrade / the node's runtime version");
+  }
+
   // 3b. Voucher citations: the summary is recomputed from the proven items only.
   if (citation.schema === VOUCHER_CITATION_SCHEMA) {
     const s = summarizeVouchers(items, { genesis: citation.chain.genesis_hash });
@@ -514,6 +572,11 @@ function shapeError(c) {
     if (it.value !== null && !HEX_RE.test(String(it.value))) return "item.value must be lowercase hex or null";
   }
   if (!Array.isArray(c.proof)) return "proof must be an array";
+  if (c.code !== undefined) {
+    const d = c.code;
+    if (!d || typeof d !== "object" || !Array.isArray(d.proof)) return "code must be an object with a proof array";
+    if (!HASH_RE.test(String(d.hash)) || !HASH_RE.test(String(d.executing_hash))) return "code.hash and code.executing_hash must be lowercase 0x hashes";
+  }
   return null;
 }
 
