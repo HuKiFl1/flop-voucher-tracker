@@ -377,14 +377,15 @@ function registerProof(server, app) {
       every_block: z.boolean().optional().describe("Prove every block in the window (rules out transients between the ends; at most 120 blocks, less on a hosted copy)"),
       link: z.boolean().optional().describe("Carry every header from..to so linkage checks offline (default: on up to 128 blocks)"),
       events: z.boolean().optional().describe("Also prove System::Events at every block in (from, to] and decode it with pinned metadata (catches credits that land and settle between samples; at most 120 blocks, 16 hosted; default span 16)"),
+      code_every_block: z.boolean().optional().describe("With events: read the runtime :code hash at every block's parent state instead of only at runtime-upgrade blocks (catches a :code write that leaves no digest item; reads about 2.6 MB per block)"),
       extrinsics: z.array(z.string()).max(32).optional().describe("Signed extrinsics from the account in the window, as \"<block number or hash>:<extrinsic index>\"; each is proven or rejected, then counted against the nonce"),
       rpc_urls: z.array(z.string().url()).max(3).optional().describe("Extra public https FLOP RPC nodes asked to confirm the window"),
     },
     annotations: READ_ONLY,
-  }, async ({ address, from, to, span, every_block, link, events, extrinsics, rpc_urls }) => {
+  }, async ({ address, from, to, span, every_block, link, events, code_every_block, extrinsics, rpc_urls }) => {
     const a = requireAddress(address);
     if (!a.ok) return fail(a.error, { address: a.address });
-    return answer(app, "prove_window", async () => ({ citation: await app.proveWindow(a.address, { from: from ?? null, to: to ?? null, span: span ?? null, everyBlock: every_block === true, link: link ?? null, extrinsics: extrinsics ?? [], rpcUrls: rpc_urls ?? [], events: events === true }) }));
+    return answer(app, "prove_window", async () => ({ citation: await app.proveWindow(a.address, { from: from ?? null, to: to ?? null, span: span ?? null, everyBlock: every_block === true, link: link ?? null, extrinsics: extrinsics ?? [], rpcUrls: rpc_urls ?? [], events: events === true, codeEveryBlock: code_every_block === true }) }));
   });
 
   const remarkOn = typeof app?.claimRemark === "function";

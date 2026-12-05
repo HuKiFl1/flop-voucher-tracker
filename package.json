@@ -1,6 +1,6 @@
 {
   "name": "flop-voucher-tracker",
-  "version": "0.11.1",
+  "version": "0.12.0",
   "description": "Read-only tracker for FLOP Testnet Agent vouchers: a public dashboard, per-wallet tracking, a voucher leaderboard, faucet health, stuck-claim reports, starter-session discovery, referral links and attribution, sponsored-session events, and nudges to spend idle grants on independent miners. Includes a keyless stdio MCP server (check_wallet and other read-only tools) and storage-proof citations for on-chain balances and voucher balances (prove_balance, prove_vouchers, verify_citation) a claim basis for sizing claims on future voucher proceeds (prove_claim_basis, claim_remark), and window proofs that prove absence across a block window with Merkle range proofs at two or every state root (prove_window), and events completeness: a System::Events storage proof at every block of a window, decoded with metadata pinned per spec version (prove_window events), read only at the AlephBFT-finalized head.",
   "license": "MIT",
   "author": "HuKiFl1",

@@ -17,7 +17,7 @@ import { minimalProof } from "./minimal-proof.mjs";
 import { ALICE, ALICE_ID, BOB, BOB_ID, INSTR, SYN_GENESIS, PALLET } from "./synthetic-vouchers.mjs";
 import { signedRemark, inherent, bindPayload, pledgePayload } from "./synthetic-chain.mjs";
 import { syntheticMetadata, encodeEvents } from "./synthetic-metadata.mjs";
-import { SYSTEM_EVENTS_KEY, SYSTEM_EVENT_COUNT_KEY } from "../../src/events-proof.mjs";
+import { SYSTEM_EVENTS_KEY, SYSTEM_EVENT_COUNT_KEY, CODE_KEY } from "../../src/events-proof.mjs";
 
 export { ALICE, ALICE_ID, BOB, BOB_ID, SYN_GENESIS, INSTR, signedRemark, inherent, bindPayload, pledgePayload };
 const h = (s) => "0x" + createHash("sha256").update(s).digest("hex");
@@ -44,7 +44,10 @@ export const credit = (name, o = {}) => ({ id: h(`wcredit-${name}`), v: { chain:
  *         credits: {n: [credit,...]}, body: {n: [Buffer,...]}, aliceMissing: {n: true}, instrumentCount, layout,
  *         events: {n: [event,...]}, rawEvents: {n: Buffer}, eventCount: {n: k}, metaOpts: {version: opts},
  *         envUpdated: {n: true} (RuntimeEnvironmentUpdated digest 0x08 in N's header: a set_code block),
- *         lruMissing: {n: true} (no System::LastRuntimeUpgrade), specName: {n: name} }
+ *         lruMissing: {n: true} (no System::LastRuntimeUpgrade), specName: {n: name},
+ *         code: {n: label} (the :code in block n's state, carried forward; default "code-spec-<spec executing n+1>"),
+ *         metaByCode: {label: opts} (metadata the runtime with that :code serves; default metaOpts[spec]),
+ *         noCode: {n: true} (no :code key in the state) }
  * Every block carries System::Events (default: one ExtrinsicSuccess) and System::EventCount.
  * Values carry forward: balance/nonce/hold/spec at n is the latest given at or below n.
  */
@@ -52,6 +55,9 @@ export function makeWindowChain(spec = {}) {
   const from = spec.from ?? 100, to = spec.to ?? 110;
   const latest = (m, n, dflt) => { const ks = Object.keys(m ?? {}).map(Number).filter((k) => k <= n).sort((a, b) => a - b); return ks.length ? m[ks[ks.length - 1]] : dflt; };
   const blocks = new Map();
+  // :code in block n's state. Default: a code named after the spec that runs block n+1 (so an ordinary upgrade changes it).
+  const codeLabelAt = (n) => { const ks = Object.keys(spec.code ?? {}).map(Number).filter((k) => k <= n).sort((a, b) => a - b); return ks.length ? spec.code[ks[ks.length - 1]] : `code-spec-${latest(spec.spec, n + 1, 1014042)}`; };
+  const codeBytes = (label) => Buffer.from(`synthetic runtime code :: ${label} :: `.padEnd(64, "x"));
   let parent = h("parent-of-window");
   for (let n = from; n <= to; n++) {
     const entries = [[keys.instrumentCount(), encode.u32(spec.instrumentCount ?? 3)]];
@@ -68,7 +74,9 @@ export function makeWindowChain(spec = {}) {
     if (!spec.lruMissing?.[n]) entries.push([SYSTEM_LAST_RUNTIME_UPGRADE_KEY, encodeLastRuntimeUpgrade({ spec_version: latest(spec.spec, n, 1014042), spec_name: latest(spec.specName, n, "flop-testnet") }, encodeCompact)]);
     const sv = latest(spec.spec, n, 1014042);
     const evList = spec.events?.[n] ?? [{ pallet: "System", event: "ExtrinsicSuccess", phase: 0 }];
-    const evBytes = spec.rawEvents?.[n] ?? encodeEvents(evList, spec.metaOpts?.[sv] ?? {});
+    if (!spec.noCode?.[n]) entries.push([CODE_KEY, codeBytes(codeLabelAt(n))]);
+    // Events of block n are encoded by the code in the PARENT's state (the code that executes n).
+    const evBytes = spec.rawEvents?.[n] ?? encodeEvents(evList, spec.metaByCode?.[codeLabelAt(n - 1)] ?? spec.metaOpts?.[sv] ?? {});
     if (evBytes.length) entries.push([SYSTEM_EVENTS_KEY, evBytes]);
     const ec = spec.eventCount?.[n] ?? evList.length;
     if (ec) entries.push([SYSTEM_EVENT_COUNT_KEY, Buffer.from([ec & 255, (ec >> 8) & 255, 0, 0])]);
@@ -87,7 +95,9 @@ export function makeWindowChain(spec = {}) {
   const specAt = (n) => latest(spec.spec, n, 1014042);
   const mdCache = new Map();
   const metadataAt = (n) => { const v = specAt(n); if (!mdCache.has(v)) mdCache.set(v, toHex(syntheticMetadata(spec.metaOpts?.[v] ?? {}))); return mdCache.get(v); };
-  return { from, to, blocks, byHash, head: blocks.get(to), specAt, metadataAt };
+  // What Metadata_metadata returns when called at block n's hash: the runtime in n's state (it executes n+1).
+  const metadataAtState = (n) => { const label = codeLabelAt(n); const o = spec.metaByCode?.[label]; return o ? toHex(syntheticMetadata(o)) : metadataAt(n + 1); };
+  return { from, to, blocks, byHash, head: blocks.get(to), specAt, metadataAt, metadataAtState, codeLabelAt, codeBytes };
 }
 
 const rpcHeader = (b) => ({ parentHash: b.parent_hash, number: "0x" + b.number.toString(16), stateRoot: b.state_root, extrinsicsRoot: b.extrinsics_root, digest: { logs: b.digest_logs } });
@@ -114,6 +124,11 @@ export function windowRpc(chain, ctl = {}) {
         const b = chain.byHash.get(params?.[1]);
         if (!b) return fail("Unknown block");
         if (ctl.failEvents?.[b.block.number] && params[0].includes(SYSTEM_EVENTS_KEY)) return fail("Request timeout");
+        if (params[0].includes(CODE_KEY)) {
+          ctl.codeReads = (ctl.codeReads ?? 0) + 1;
+          if (ctl.pruned?.[b.block.number]) return fail("State already discarded for block");
+          // A real node sends the hashed :code value too; the fake does the same (the citer drops it).
+        }
         if (ctl.dropEventNodes?.[b.block.number] && params[0].includes(SYSTEM_EVENTS_KEY)) return ok({ at: params[1], proof: minimalProof(b.block.state_root, params[0], b.nodes).slice(ctl.dropEventNodes[b.block.number]) });
         let proof = ctl.fullProofs ? b.nodes : minimalProof(b.block.state_root, params[0], b.nodes);
         if (ctl.dropFromProof?.[b.block.number]) proof = proof.slice(ctl.dropFromProof[b.block.number]);
@@ -139,7 +154,8 @@ export function windowRpc(chain, ctl = {}) {
         if (!b) return fail("Unknown block");
         if (ctl.metadata) return ok(ctl.metadata);
         const n = b.block.number;
-        return ok(chain.metadataAt(n + 1));
+        if (ctl.prunedMetadata?.[n]) return fail("State already discarded");
+        return ok(chain.metadataAtState(n));
       }
       default: return fail();
     }

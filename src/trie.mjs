@@ -145,7 +145,7 @@ export function keyNibbles(key) {
 }
 
 /** Builds the hash → node map from a proof (array of hex strings). Order and duplicates do not matter. */
-export function proofDb(proof) {
+export function proofDb(proof, { skipOversize = false } = {}) {
   if (!Array.isArray(proof)) throw new ProofError("proof must be an array of hex nodes");
   if (proof.length > LIMITS.maxNodes) throw new ProofError("proof has too many nodes");
   const db = new Map();
@@ -153,7 +153,11 @@ export function proofDb(proof) {
   for (const n of proof) {
     let b;
     try { b = fromHex(n); } catch { throw new ProofError("proof node is not hex"); }
-    if (b.length > LIMITS.maxNodeBytes) throw new ProofError("proof node too large");
+    // skipOversize (the :code read, 0.12.0): a hashed value larger than a node (the runtime
+    // wasm, about 2.6 MB on FLOP Testnet) is never needed to read the value's hash from its
+    // leaf, so it is dropped here instead of failing the whole proof.
+    // Skipped bytes still count toward the proof budget, so a citation cannot smuggle in unbounded junk.
+    if (b.length > LIMITS.maxNodeBytes) { if (skipOversize) { total += b.length; if (total > LIMITS.maxProofBytes) throw new ProofError("proof too large"); continue; } throw new ProofError("proof node too large"); }
     total += b.length;
     if (total > LIMITS.maxProofBytes) throw new ProofError("proof too large");
     db.set(toHex(blake2_256(b)), b);
@@ -161,12 +165,7 @@ export function proofDb(proof) {
   return db;
 }
 
-/**
- * Looks `key` up under `root` using only the nodes in `db`.
- * Returns { found, value } or throws ProofError (code "incomplete_proof") when
- * a node it needs is not in the proof.
- */
-export function lookup(root, key, db) {
+function walk(root, key, db) {
   const rootHex = typeof root === "string" ? root.toLowerCase() : toHex(root);
   const getNode = (hashHex, what) => {
     const n = db.get(hashHex);
@@ -177,21 +176,45 @@ export function lookup(root, key, db) {
   let enc = getNode(rootHex, "root node");
   for (let depth = 0; depth < LIMITS.maxDepth; depth++) {
     const node = decodeNode(enc);
-    if (node.type === "empty") return { found: false, value: null };
+    if (node.type === "empty") return { found: false, getNode };
     const p = node.partial;
     if (node.type === "leaf") {
-      if (p.length !== rem.length || p.some((x, i) => x !== rem[i])) return { found: false, value: null };
-      return { found: true, value: resolveValue(node.value, getNode) };
+      if (p.length !== rem.length || p.some((x, i) => x !== rem[i])) return { found: false, getNode };
+      return { found: true, nodeValue: node.value, getNode };
     }
-    if (rem.length < p.length || p.some((x, i) => x !== rem[i])) return { found: false, value: null };
+    if (rem.length < p.length || p.some((x, i) => x !== rem[i])) return { found: false, getNode };
     rem = rem.slice(p.length);
-    if (rem.length === 0) return node.value ? { found: true, value: resolveValue(node.value, getNode) } : { found: false, value: null };
+    if (rem.length === 0) return node.value ? { found: true, nodeValue: node.value, getNode } : { found: false, getNode };
     const child = node.children[rem[0]];
-    if (!child) return { found: false, value: null };
+    if (!child) return { found: false, getNode };
     rem = rem.slice(1);
     enc = child.hash ? getNode(toHex(child.hash), "trie node") : child.inline;
   }
   throw new ProofError("trie walk too deep", "malformed_node");
+}
+
+/**
+ * Looks `key` up under `root` using only the nodes in `db`.
+ * Returns { found, value } or throws ProofError (code "incomplete_proof") when
+ * a node it needs is not in the proof.
+ */
+export function lookup(root, key, db) {
+  const w = walk(root, key, db);
+  return w.found ? { found: true, value: resolveValue(w.nodeValue, w.getNode) } : { found: false, value: null };
+}
+
+/**
+ * Like lookup, but returns blake2_256(value) without needing the value itself.
+ * In state version 1 a value over 32 bytes sits in the trie as a hashed value, so
+ * the leaf already carries the hash (the :code read relies on this: the leaf is
+ * about 40 bytes, the value megabytes). An inline value is hashed here. Returns
+ * { found, hash (0x hex, or null), hashed (true when read from a hashed-value leaf) }.
+ */
+export function lookupValueHash(root, key, db) {
+  const w = walk(root, key, db);
+  if (!w.found) return { found: false, hash: null, hashed: false };
+  if (w.nodeValue.hash) return { found: true, hash: toHex(w.nodeValue.hash), hashed: true };
+  return { found: true, hash: toHex(blake2_256(w.nodeValue.inline)), hashed: false };
 }
 
 function resolveValue(v, getNode) {

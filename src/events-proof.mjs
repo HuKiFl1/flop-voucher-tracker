@@ -33,8 +33,8 @@
 //
 // Pure functions here; window-proof.mjs fetches and wires them in.
 import { Buffer } from "node:buffer";
-import { twox128, toHex } from "./hashing.mjs";
-import { proofDb, lookup, ProofError, decodeCompact } from "./trie.mjs";
+import { twox128, toHex, fromHex, blake2_256 } from "./hashing.mjs";
+import { proofDb, lookup, lookupValueHash, ProofError, decodeCompact, LIMITS } from "./trie.mjs";
 import { decodeEvents, palletEvents, ScaleError } from "./scale-metadata.mjs";
 
 const cat = (...b) => Buffer.concat(b.map((x) => Buffer.from(x)));
@@ -51,6 +51,17 @@ export const EVENT_PROOF_BYTES = Object.freeze({ min: 2_000, typical: 10_000, ma
 /** Metadata hashes pinned at release, by "spec_name/spec_version". Informational: a citation's own pin is what decoding uses. */
 export const KNOWN_METADATA = Object.freeze({
   "flop-testnet/1014042": "0x885c58cb1af02943a4b45c727c0b2f1ca21000aacd5e814aa83f9d2c81cbc57c",
+  "flop-testnet/1014047": "0x5996924abf3e87030176c937e1484a35e02c2b7c5f1b29855d65cfe18156eb04",
+});
+
+/**
+ * blake2_256(:code) of runtime releases the storage decoders (System::Account, Assets, Ledger layouts)
+ * were checked against, read from FLOP Testnet state with a storage proof. Informational: a citation's
+ * own proven code hash is what decoding uses; an unknown hash is reported, not refused.
+ */
+export const KNOWN_CODE_HASHES = Object.freeze({
+  "flop-testnet/1014042": "0x4dd47f4e034205aff7694db86ff3274cc5d2f42a52629530f49e3774c3809ac5",
+  "flop-testnet/1014047": "0xedf2dba482ee41ce8c78699624ffa58c72b641e7568b8668e685f4839dd5c90a",
 });
 
 /** Events that carry voucher meaning, and how each moves Assets::Account (balance) for an account. */
@@ -123,17 +134,21 @@ export function eventsProofAt(block, proof) {
  * instruments: { instrumentId: leg }  (voucher legs proven at the window ends)
  */
 export function blockEvents(raw, mdBySpec, accountId, instruments) {
-  const base = { number: raw.number, hash: raw.hash, runtime: raw.runtime };
+  const base = { number: raw.number, hash: raw.hash, runtime: raw.runtime, ...(raw.code?.hash ? { code_hash: raw.code.hash } : {}) };
   if (raw.executing && !raw.executing.ok) return { ...base, ok: false, reason: raw.executing.reason };
+  if (raw.code && !raw.code.ok) return { ...base, ok: false, reason: raw.code.reason };
   if (!raw.runtime) return { ...base, ok: false, reason: "no System::LastRuntimeUpgrade at this block; cannot pin the decoder" };
-  const key = `${raw.runtime.spec_name}/${raw.runtime.spec_version}`;
+  // 0.12.0: the decoder is keyed by the executing :code hash when the block carries one
+  // (the spec label is secondary); a block without one (a 0.11 citation) keys by spec.
+  const spec = `${raw.runtime.spec_name}/${raw.runtime.spec_version}`;
+  const key = raw.code?.hash ?? spec;
   const md = mdBySpec.get(key);
-  if (!md) return { ...base, ok: false, reason: `no metadata pinned for spec ${key}` };
+  if (!md) return { ...base, ok: false, reason: raw.code?.hash ? `no metadata pinned for :code ${key} (${spec})` : `no metadata pinned for spec ${key}` };
   const schema = eventSchemaError(md);
-  if (schema) return { ...base, ok: false, reason: `metadata for ${key}: ${schema}` };
+  if (schema) return { ...base, ok: false, reason: `metadata for ${raw.code?.hash ?? key}: ${schema}` };
   let events;
   try { events = decodeEvents(md, raw.events_bytes); }
-  catch (e) { return { ...base, ok: false, reason: `undecodable with the metadata for ${key}: ${e instanceof ScaleError ? e.message : String(e?.message ?? e)}`.slice(0, 300) }; }
+  catch (e) { return { ...base, ok: false, reason: `undecodable with the metadata for ${raw.code?.hash ?? key}: ${e instanceof ScaleError ? e.message : String(e?.message ?? e)}`.slice(0, 300) }; }
   if (events.length !== raw.event_count) return { ...base, ok: false, reason: `EventCount is ${raw.event_count} but ${events.length} events decoded` };
   const acct = String(accountId).toLowerCase();
   const found = [], mentions = [];
@@ -167,7 +182,7 @@ export function blockEvents(raw, mdBySpec, accountId, instruments) {
     }
     if (touches) mentions.push({ ...at, pallet: e.pallet, event: e.event });
   }
-  return { ...base, ok: true, spec: key, event_count: events.length, found, mentions, holds_unattributed: holdsUnattributed };
+  return { ...base, ok: true, spec, event_count: events.length, found, mentions, holds_unattributed: holdsUnattributed };
 }
 
 /**
@@ -181,7 +196,7 @@ export function blockEvents(raw, mdBySpec, accountId, instruments) {
  * A, B:     window-end snapshots (legs with balance and on_hold)
  * pins:     [{ spec_name, spec_version, hash }]
  */
-export function foldEvents({ blocks, linked, A, B, pins = [] }) {
+export function foldEvents({ blocks, linked, A, B, pins = [], code = null }) {
   const byN = new Map();
   for (const b of blocks) {
     if (!(b.number > A.number && b.number <= B.number)) throw Object.assign(new Error(`events for #${b.number} are outside the window (#${A.number}, #${B.number}]`), { check: "events_window" });
@@ -240,11 +255,36 @@ export function foldEvents({ blocks, linked, A, B, pins = [] }) {
     missing,
     unreconciled_legs: unreconciled,
     reconcile,
-    metadata: [...pins].map((p) => ({ spec_name: p.spec_name, spec_version: p.spec_version, hash: p.hash })).sort((a, b) => a.spec_version - b.spec_version || (a.spec_name < b.spec_name ? -1 : 1)),
+    metadata: [...pins].map((p) => ({ ...(p.code_hash ? { code_hash: p.code_hash } : {}), spec_name: p.spec_name, spec_version: p.spec_version, hash: p.hash })).sort((a, b) => a.spec_version - b.spec_version || (a.spec_name < b.spec_name ? -1 : a.spec_name > b.spec_name ? 1 : 0) || ((a.code_hash ?? "") < (b.code_hash ?? "") ? -1 : 1)),
+    code: code ? foldCode({ code, ok, A, B }) : null,
     counts,
     findings: found,
     mentions,
     ledger_hold_events_unattributed: holdsUnattributed,
+  };
+}
+
+/**
+ * The code section of the events result: which :code hash decoded which blocks,
+ * and the swaps seen. Pure; sorted; swaps come from detectCodeSwaps and are only
+ * ever added to, never cleared, by the fold.
+ */
+function foldCode({ code, ok, A, B }) {
+  const hashes = [...new Set(ok.map((b) => b.code_hash).filter(Boolean))].sort();
+  const swaps = [...(code.swaps ?? [])].sort((a, b) => a.block - b.block);
+  const decodedBy = {};
+  for (const b of ok) if (b.code_hash) (decodedBy[b.code_hash] ??= []).push(b.number);
+  const spans = Object.entries(decodedBy).map(([hash, ns]) => ({ code_hash: hash, first_block: Math.min(...ns), last_block: Math.max(...ns), blocks: ns.length })).sort((a, b) => a.first_block - b.first_block || (a.code_hash < b.code_hash ? -1 : 1));
+  return {
+    proven: true,
+    mode: code.mode,
+    reads: [...(code.reads ?? [])].sort((a, b) => a - b),
+    executing_code_hashes: hashes,
+    storage_layout: hashes.length > 0 && hashes.every((h) => Object.values(KNOWN_CODE_HASHES).includes(h)) ? "known_release" : "unverified",
+    decoded_by: spans,
+    swaps,
+    silent_swaps: swaps.filter((s) => s.kind === "silent_code_swap" || s.kind === "undeclared_code_change" || s.kind === "code_swap_spec_unobserved").length,
+    window: { from: A.number, to: B.number },
   };
 }
 
@@ -288,7 +328,7 @@ const sameRt = (a, b) => !!a && !!b && a.spec_version === b.spec_version && a.sp
  *   "not_used_parent_is_set_code_block" (parent(N) is a set_code block, so the
  *   node's runtime there is the next runtime, not the one that executed N).
  */
-export function checkExecutingRuntime({ number, lru, parentLru, parentKnown = true, codeChange = false, parentCodeChange = false, parentNodeRuntime = null, nodeRuntime = null }) {
+export function checkExecutingRuntime({ number, lru, parentLru, parentKnown = true, codeChange = false, parentCodeChange = false, parentNodeRuntime = null, nodeRuntime = null, codeChanged = null }) {
   const fail = (reason) => ({ ok: false, reason: `executing runtime at #${number}: ${reason}` });
   if (!lru) return fail("no System::LastRuntimeUpgrade in this block's state; cannot pin the decoder");
   // parentKnown: false when the parent's LastRuntimeUpgrade was not proven (no
@@ -296,6 +336,7 @@ export function checkExecutingRuntime({ number, lru, parentLru, parentKnown = tr
   // is incomplete_proof anyway; the child is still decoded with its own proven
   // LastRuntimeUpgrade unless the parent header signals a code change, where the
   // parent value is needed to tell a normal upgrade from an unusual one.
+  let code_swap = null;
   if (!parentKnown) {
     if (parentCodeChange) return fail(`the parent #${number - 1} signals a runtime environment update and its LastRuntimeUpgrade is not proven; cannot cross-check`);
   } else {
@@ -304,7 +345,15 @@ export function checkExecutingRuntime({ number, lru, parentLru, parentKnown = tr
     const changed = !sameRt(lru, parentLru);
     if (changed && codeChange) return fail(`LastRuntimeUpgrade changed in this block (${rtKey(parentLru)} -> ${rtKey(lru)}) and this block's header signals a runtime environment update; stock FRAME writes it in the next block`);
     if (changed && !parentCodeChange) return fail(`LastRuntimeUpgrade changed from the parent (${rtKey(parentLru)} -> ${rtKey(lru)}) but the parent #${number - 1} has no RuntimeEnvironmentUpdated digest`);
-    if (!changed && parentCodeChange) return fail(`the parent #${number - 1} signals a runtime environment update but LastRuntimeUpgrade is unchanged (${rtKey(lru)}); a code change without a spec_version / spec_name bump is not detectable here`);
+    // codeChanged (0.12.0): true / false when the proven :code hash at the parent state differs / equals
+    // the one at the grandparent; null when it was not read (then the old, fail-closed rules apply).
+    if (changed && codeChanged === false) return fail(`LastRuntimeUpgrade changed (${rtKey(parentLru)} -> ${rtKey(lru)}) but the proven :code hash did not change at the parent #${number - 1}`);
+    if (!changed && parentCodeChange) {
+      if (codeChanged === true) code_swap = "silent_code_swap";
+      else if (codeChanged === false) code_swap = "noop_code_write";
+      else return fail(`the parent #${number - 1} signals a runtime environment update but LastRuntimeUpgrade is unchanged (${rtKey(lru)}) and the :code hash was not read there; a code change without a spec_version / spec_name bump is not detectable without it`);
+    }
+    if (!changed && !parentCodeChange && codeChanged === true) code_swap = "undeclared_code_change";
   }
   // state_getRuntimeVersion(parent(N)) runs the runtime in parent(N)'s state,
   // which is the runtime that executed N, UNLESS parent(N) is itself a set_code
@@ -319,7 +368,7 @@ export function checkExecutingRuntime({ number, lru, parentLru, parentKnown = tr
   // state_getRuntimeVersion(N): one block early on a set_code block N. Anywhere
   // else it must equal LastRuntimeUpgrade at N. Never used to select a decoder.
   if (nodeRuntime && !codeChange && !sameRt(nodeRuntime, lru)) return fail(`the node reports runtime ${rtKey(nodeRuntime)} at #${number} but this block has no RuntimeEnvironmentUpdated digest and LastRuntimeUpgrade here is ${rtKey(lru)}`);
-  return { ok: true, spec: lru, node_check };
+  return { ok: true, spec: lru, node_check, code_swap };
 }
 
 /**
@@ -334,7 +383,7 @@ export function checkExecutingRuntime({ number, lru, parentLru, parentKnown = tr
  * Returns the raws with `executing` attached; blockEvents refuses to decode a
  * block whose `executing.ok` is false.
  */
-export function executingRuntimes({ raws, A, headers, nodeRuntimeByNumber = new Map() }) {
+export function executingRuntimes({ raws, A, headers, nodeRuntimeByNumber = new Map(), codeReads = null, codeMode = "digest", B = null }) {
   const hdr = new Map(headers.map((h) => [h.number, h]));
   const lru = new Map();
   if (A) lru.set(A.number, A.runtime ?? null);
@@ -342,8 +391,15 @@ export function executingRuntimes({ raws, A, headers, nodeRuntimeByNumber = new 
   for (const r of [...raws].sort((a, b) => a.number - b.number || (a.hash < b.hash ? -1 : 1))) {
     if (!lru.has(r.number) || (lru.get(r.number) == null && r.runtime)) lru.set(r.number, r.runtime ?? null);
   }
+  const top = B ?? Math.max(...raws.map((r) => r.number), A?.number ?? 0);
+  const codeBy = codeReads ? codeByHeight({ from: A.number, to: top, headers, reads: codeReads, mode: codeMode }) : null;
   const sorted = [...raws].sort((a, b) => a.number - b.number || (a.hash < b.hash ? -1 : 1));
-  return sorted.map((r) => {
+  const out = sorted.map((r) => {
+    let codeChanged = null;
+    if (codeBy) {
+      const p = codeBy.get(r.number - 1) ?? null, g = codeBy.get(r.number - 2) ?? null;
+      if (p && g) codeChanged = p !== g;
+    }
     const executing = checkExecutingRuntime({
       number: r.number,
       lru: r.runtime,
@@ -353,8 +409,147 @@ export function executingRuntimes({ raws, A, headers, nodeRuntimeByNumber = new 
       parentCodeChange: headerSignalsRuntimeEnvironmentUpdate(hdr.get(r.number - 1)),
       parentNodeRuntime: nodeRuntimeByNumber.get(r.number - 1) ?? null,
       nodeRuntime: nodeRuntimeByNumber.get(r.number) ?? null,
+      codeChanged,
     });
-    return { ...r, executing };
+    let code;
+    if (codeBy) {
+      const ch = codeBy.get(r.number - 1) ?? null;
+      code = ch
+        ? { ok: true, hash: ch, from: r.number - 1, source: codeReads.has(r.number - 1) ? "read" : "carried" }
+        : { ok: false, reason: `executing code at #${r.number}: no :code hash is pinned at the parent state #${r.number - 1} (read missing or unverified, or carried across an unread block)` };
+    }
+    return { ...r, executing, ...(code ? { code } : {}) };
   });
+  return out;
 }
 
+/* ------------------------ executing code per block (0.12.0) ------------------------ */
+// Which runtime CODE encoded block N's events? The :code value in parent(N)'s
+// state, i.e. the state root in header N-1. Spec numbers are labels of that code,
+// never a proof of it: set_code_without_checks (or apply_authorized_upgrade with
+// check_version false) can swap :code at an unchanged spec_version, and stock
+// FRAME then never rewrites System::LastRuntimeUpgrade, so every version read
+// (LastRuntimeUpgrade, state_getRuntimeVersion) still agrees while the encoder
+// changed. The decoder cache is therefore keyed by blake2_256(:code), read with a
+// storage proof against the parent's state_root.
+//
+// Cost: :code is megabytes (2.6 MB on FLOP Testnet). In state version 1 the trie
+// leaf holds the 32-byte hash of the value, so a proof of the LEAF is about 700
+// bytes; the node still sends the value, and the citer drops it (checking it
+// hashes to the leaf's value hash) so the citation stays small.
+//
+// Read plan, two modes:
+//   digest (default)  read :code at the window start state A, and at every state M in (A, B]
+//                     whose header carries RuntimeEnvironmentUpdated (0x08). Between those it is
+//                     carried forward. Assumption: :code is written only through
+//                     frame_system::update_code_in_storage (set_code, set_code_without_checks,
+//                     apply_authorized_upgrade[_without_checks]), which deposits the digest item.
+//   every_block       read :code at every state in [A, B-1] and at digest blocks. Also catches a
+//                     write with no digest (system.set_storage on :code, a migration, a non-stock
+//                     executive): the hash changes at a block with no 0x08 -> undeclared_code_change.
+export const CODE_KEY = "0x3a636f6465"; // b":code"
+export const CODE_MODES = Object.freeze(["digest", "every_block"]);
+
+/** Checks a :code read proof against `block.state_root`; returns blake2_256(:code). Throws ProofError. */
+export function codeHashAt(block, proof) {
+  const db = proofDb(proof, { skipOversize: true });
+  const r = lookupValueHash(block.state_root, CODE_KEY, db);
+  if (!r.found) throw new ProofError(":code is absent from this state", "bad_value");
+  return { number: block.number, hash: block.hash, code_hash: r.hash, hashed_value: r.hashed };
+}
+
+/**
+ * Takes a node's state_getReadProof reply for :code and returns the compact proof
+ * (nodes up to maxNodeBytes) plus the code hash. A dropped oversize node must be
+ * the :code value itself: it has to hash to the value hash in the leaf. Throws
+ * ProofError otherwise, including for state version 0 (value inline in the leaf,
+ * too large to cite).
+ */
+export function compactCodeProof(block, nodes) {
+  if (!Array.isArray(nodes)) throw new ProofError("proof must be an array of hex nodes");
+  const kept = [], dropped = [];
+  for (const n of nodes) {
+    const b = fromHex(String(n));
+    if (b.length > LIMITS.maxNodeBytes) dropped.push(toHex(blake2_256(b))); else kept.push(String(n).toLowerCase());
+  }
+  const proof = [...new Set(kept)].sort();
+  const r = codeHashAt(block, proof);
+  if (!r.hashed_value) throw new ProofError(":code is stored inline in the trie (state version 0); a proof of it is too large to cite", "bad_value");
+  for (const d of dropped) if (d !== r.code_hash) throw new ProofError("the node sent a large trie node that is not the :code value the leaf hashes", "bad_proof");
+  return { proof, code_hash: r.code_hash };
+}
+
+/** Header numbers whose post-state :code must be read to pin every block in (A, B]. */
+export function codeReadPlan({ from, to, headers, mode = "digest" }) {
+  if (!CODE_MODES.includes(mode)) throw new Error(`code mode must be one of ${CODE_MODES.join(", ")}`);
+  const hdr = new Map(headers.map((h) => [h.number, h]));
+  const out = new Set([from]);
+  for (let m = from + 1; m <= to; m++) if (headerSignalsRuntimeEnvironmentUpdate(hdr.get(m))) out.add(m);
+  if (mode === "every_block") for (let m = from; m < to; m++) out.add(m);
+  return [...out].sort((a, b) => a - b);
+}
+
+/**
+ * :code hash in each state of [from, to] (null = unknown). A pure function of
+ * (reads, headers): a read is used where it exists; in digest mode an unread state
+ * inherits from the previous one only if its header has no 0x08 and the previous is
+ * known. Unknown stays unknown: a failed read never turns into "unchanged".
+ */
+export function codeByHeight({ from, to, headers, reads, mode = "digest" }) {
+  const hdr = new Map(headers.map((h) => [h.number, h]));
+  const out = new Map();
+  for (let m = from; m <= to; m++) {
+    if (reads.has(m)) out.set(m, reads.get(m));
+    // carry only across a header we HAVE and that has no 0x08: an unseen header could hide a set_code
+    else if (mode === "digest" && m > from && out.get(m - 1) && hdr.has(m) && !headerSignalsRuntimeEnvironmentUpdate(hdr.get(m))) out.set(m, out.get(m - 1));
+    else out.set(m, null);
+  }
+  return out;
+}
+
+/**
+ * Swap records for blocks M in (from, to] where both the parent state's and M's
+ * :code hash are known. Order independent (keyed by height); a record is never
+ * removed by later data.
+ *   silent_code_swap        0x08 at M, :code hash changed, LastRuntimeUpgrade unchanged at M+1
+ *   spec_upgrade            0x08 at M, :code hash changed, LastRuntimeUpgrade moved at M+1 (the normal path)
+ *   code_swap_spec_unobserved  0x08 at M, hash changed, M is the last block of the window (M+1 not proven)
+ *   undeclared_code_change  hash changed at a state whose header has no 0x08
+ *   noop_code_write         0x08 at M but the hash is the same
+ */
+export function detectCodeSwaps({ from, to, headers, codeBy, lruBy }) {
+  const hdr = new Map(headers.map((h) => [h.number, h]));
+  const same = (a, b) => !!a && !!b && a.spec_version === b.spec_version && a.spec_name === b.spec_name;
+  const swaps = [];
+  for (let m = from + 1; m <= to; m++) {
+    const prev = codeBy.get(m - 1) ?? null, cur = codeBy.get(m) ?? null;
+    if (!prev || !cur) continue;
+    const declared = headerSignalsRuntimeEnvironmentUpdate(hdr.get(m));
+    const changed = prev !== cur;
+    if (!declared && !changed) continue;
+    const specAt = lruBy.get(m) ?? null, specNext = m + 1 <= to ? (lruBy.get(m + 1) ?? null) : null;
+    let kind;
+    if (!changed) kind = "noop_code_write";
+    else if (!declared) kind = "undeclared_code_change";
+    else if (m + 1 > to || !specNext || !specAt) kind = "code_swap_spec_unobserved";
+    else kind = same(specAt, specNext) ? "silent_code_swap" : "spec_upgrade";
+    swaps.push({
+      block: m, block_hash: hdr.get(m)?.hash ?? null, kind, declared_by_digest: declared,
+      old_code_hash: prev, new_code_hash: cur,
+      spec_at_block: specAt ? `${specAt.spec_name}/${specAt.spec_version}` : null,
+      spec_next_block: specNext ? `${specNext.spec_name}/${specNext.spec_version}` : null,
+      first_block_on_new_code: m + 1 <= to ? m + 1 : null,
+    });
+  }
+  return swaps.sort((a, b) => a.block - b.block);
+}
+
+/** Proven LastRuntimeUpgrade by height, as executingRuntimes builds it (a value beats an absence). */
+export function lruByHeight({ raws, A }) {
+  const lru = new Map();
+  if (A) lru.set(A.number, A.runtime ?? null);
+  for (const r of [...raws].sort((a, b) => a.number - b.number || (a.hash < b.hash ? -1 : 1))) {
+    if (!lru.has(r.number) || (lru.get(r.number) == null && r.runtime)) lru.set(r.number, r.runtime ?? null);
+  }
+  return lru;
+}

@@ -82,7 +82,8 @@ test("synthetic set_code boundary: the set_code block is decoded with the old sp
 });
 
 test("synthetic unusual paths are flagged, not guessed: code change without spec bump; LastRuntimeUpgrade change without digest", async () => {
-  const a = await cite({ from: 100, to: 105, envUpdated: { 104: true } }, { from: 100, to: 105 });
+  // codeMode "off" is the 0.11 behaviour: the :code hash is not read, so a digest at an unchanged spec stays undetectable.
+  const a = await cite({ from: 100, to: 105, envUpdated: { 104: true } }, { from: 100, to: 105, codeMode: "off" });
   assert.equal(a.c.result.events.verdict, "incomplete_proof");
   const m = a.c.result.events.missing.find((x) => x.block === 105);
   assert.match(m.reason, /signals a runtime environment update but LastRuntimeUpgrade is unchanged/);
@@ -119,7 +120,7 @@ test("node runtime version disagreeing with LastRuntimeUpgrade away from a set_c
 });
 
 test("offline verify applies the proven cross-check (LastRuntimeUpgrade + digest) and says the node comparison was not asked", async () => {
-  const { c } = await cite({ from: 100, to: 105, envUpdated: { 104: true } }, { from: 100, to: 105 });
+  const { c } = await cite({ from: 100, to: 105, envUpdated: { 104: true } }, { from: 100, to: 105, codeMode: "off" });
   const { syntheticMetadata } = await import("./helpers/synthetic-metadata.mjs");
   const v2 = await verifyWindow(c, { offline: true, metadata: [syntheticMetadata()] });
   assert.ok(v2.checks.some((x) => x.name === "events: executing runtime" && /offline/.test(x.detail)), JSON.stringify(v2.checks));

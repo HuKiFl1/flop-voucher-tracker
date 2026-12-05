@@ -67,6 +67,7 @@ import { readClaimExtrinsic } from "./claim-remark.mjs";
 import {
   EVENT_PROOF_KEYS, SYSTEM_EVENTS_KEY, SYSTEM_EVENT_COUNT_KEY, MAX_EVENT_BLOCKS, KNOWN_METADATA,
   eventsProofAt, blockEvents, foldEvents, executingRuntimes,
+  CODE_KEY, CODE_MODES, KNOWN_CODE_HASHES, compactCodeProof, codeHashAt, codeReadPlan, codeByHeight, detectCodeSwaps, lruByHeight,
 } from "./events-proof.mjs";
 import { parseMetadata, metadataHash } from "./scale-metadata.mjs";
 
@@ -285,7 +286,7 @@ export function foldWindow({ snapshots, headers, extrinsics = [], events = null 
   // Events (0.11.0): every block's System::Events, decoded with pinned metadata.
   let ev = null;
   if (events) {
-    try { ev = foldEvents({ blocks: events.blocks, linked, A, B, pins: events.pins ?? [] }); }
+    try { ev = foldEvents({ blocks: events.blocks, linked, A, B, pins: events.pins ?? [], code: events.code ?? null }); }
     catch (e) { throw new WindowError(e.message, e.check ?? "events"); }
   }
   if (ev) return finishEvents({ A, B, snaps, every, linked, findings, signed, delta, exs, reset, voucherTouched, claimRemarks, ev });
@@ -335,7 +336,15 @@ function finishEvents({ A, B, snaps, every, linked, findings, signed, delta, exs
   if (!signed.complete) open.push(reset ? "remarks: the account nonce went down (reaped and recreated), so signed extrinsics in the window cannot be counted" : `remarks: ${delta - exs.length} signed extrinsic(s) from the account in the window are not in the proof; any of them could be a FLOPCLAIM remark (plain system.remark emits no event)`);
   if (ev.ledger_hold_events_unattributed > 0) open.push(`events: ${ev.ledger_hold_events_unattributed} Ledger hold event(s) (Reserved/Increased/Exited) are keyed by hold id only; they count for this account only through Holder events naming it`);
   open.push("events: what the runtime emits; a storage write with no event is caught only by the balance reconciliation at the window ends");
-  open.push("events: decoded with node-supplied runtime metadata pinned by blake2_256 to the proven spec version; the runtime code itself is not proven");
+  if (ev.code) {
+    for (const w of ev.code.swaps.filter((x) => x.kind === "silent_code_swap" || x.kind === "undeclared_code_change" || x.kind === "code_swap_spec_unobserved")) {
+      open.push(`code: ${w.kind.replace(/_/g, " ")} at #${w.block} (${w.old_code_hash.slice(0, 12)}.. -> ${w.new_code_hash.slice(0, 12)}..)${w.kind === "silent_code_swap" ? `, spec ${w.spec_at_block} unchanged` : ""}; blocks from #${w.first_block_on_new_code ?? "after the window"} on are decoded with the metadata of the new code`);
+    }
+    if (ev.code.storage_layout !== "known_release") open.push("code: the runtime code in this window is not a release the tracker's storage decoders were checked against; Assets / Ledger / System::Account layouts are not verified (the balance reconciliation still has to hold)");
+    open.push(`code: decoded with node-supplied runtime metadata pinned by blake2_256 to the proven :code hash (mode ${ev.code.mode}${ev.code.mode === "digest" ? ": :code is read at the window start and at every RuntimeEnvironmentUpdated block, so a :code write with no digest item is not covered; use every_block" : ""}); the wasm is not executed here, so metadata-from-code is the node's word, cross-checked on other nodes`);
+  } else {
+    open.push("events: decoded with node-supplied runtime metadata pinned by blake2_256 to the proven spec version; the runtime code itself is not proven (citation predates 0.12.0)");
+  }
   open.push("finality: taken from the RPC node(s), not a checked AlephBFT justification");
 
   const evTouched = ev.findings.length > 0;
@@ -404,8 +413,10 @@ async function inBatches(rpc, calls, size) {
 export async function citeWindow(address, {
   rpc = createRpc(), crossRpcs = [], now = () => Date.now(), from = null, to = null, span = null, everyBlock = false,
   link = null, extrinsics = [], batchSize = 8, maxDense = MAX_DENSE_BLOCKS,
-  events = false, maxEvents = MAX_EVENT_BLOCKS, eventsBatch = 4, retries = 2,
+  events = false, maxEvents = MAX_EVENT_BLOCKS, eventsBatch = 4, retries = 2, codeMode = "digest",
 } = {}) {
+  // "off" is the 0.11 behaviour (decoders keyed by spec only, :code not proven); kept for tests and for reproducing old citations.
+  if (codeMode !== "off" && !CODE_MODES.includes(codeMode)) throw new Error(`code_mode must be one of ${CODE_MODES.join(", ")}`);
   const addr = String(address ?? "").trim();
   const d = decodeSs58(addr);
   if (!d.ok) throw new Error(`not a valid SS58 address (${d.reason})`);
@@ -524,7 +535,7 @@ export async function citeWindow(address, {
   // Events (0.11.0): a System::Events read proof at every block in (A, B].
   let evCite = null, evFold = null;
   if (events) {
-    const r = await citeEvents({ rpc, others, headers, A: snapshots[0], retries, batch: eventsBatch, accountId });
+    const r = await citeEvents({ rpc, others, headers, A: snapshots[0], retries, batch: eventsBatch, accountId, codeMode });
     evCite = r.cite; evFold = r.fold;
   }
   const result = foldWindow({ snapshots, headers: allHeaders, extrinsics: exFold, events: evFold }); // throws on contradictions
@@ -550,7 +561,7 @@ export async function citeWindow(address, {
     chain: { genesis_hash: g, spec_name: rv?.specName ?? null, spec_version: rv?.specVersion ?? null, state_version: rv?.stateVersion ?? null },
     finality: { ...FINALITY },
     account: { address: addr, account_id: accountId },
-    window: { requested: { from: fromRef, to: toRef === finHash ? "finalized" : toRef, every_block: !!everyBlock, link: doLink, ...(events ? { events: true } : {}) } },
+    window: { requested: { from: fromRef, to: toRef === finHash ? "finalized" : toRef, every_block: !!everyBlock, link: doLink, ...(events ? { events: true, code_mode: codeMode } : {}) } },
     ranges: Object.fromEntries(Object.entries(WINDOW_RANGES).map(([k, v]) => [k, { storage: v.storage, prefix: v.prefix }])),
     headers: allHeaders.map(({ hash, ...b }) => ({ hash, ...b })),
     anchors,
@@ -566,7 +577,7 @@ export async function citeWindow(address, {
 /* -------------------------------- events --------------------------------- */
 const MD_CACHE = new Map(); // metadata hash -> parsed metadata (a few entries; metadata is about 0.5 MB)
 /** Forgets parsed metadata (content-addressed by blake2_256, so the cache never changes an answer; tests use this). */
-export function clearMetadataCache() { MD_CACHE.clear(); AT_CACHE.clear(); }
+export function clearMetadataCache() { MD_CACHE.clear(); AT_CACHE.clear(); CODE_CACHE.clear(); }
 /** Parsed metadata already loaded in this process, by its blake2_256 (or null). */
 export const cachedMetadata = (hash) => MD_CACHE.get(hash) ?? null;
 function cacheMetadata(md) {
@@ -635,9 +646,9 @@ async function nodeRuntimesAt(rpc, hs, retries) {
   return out;
 }
 
-async function citeEvents({ rpc, others, headers, A, retries, batch, accountId }) {
+async function citeEvents({ rpc, others, headers, A, retries, batch, accountId, codeMode = "digest" }) {
   const inWin = headers.filter((h) => h.number > A.number);
-  const raws = [], proofs = [], failed = [];
+  const raws = [], proofs = [], failed = [], codeFailed = [];
   const size = Math.max(1, Math.min(16, Number(batch) || 4));
   for (let i = 0; i < inWin.length; i += size) {
     const group = inWin.slice(i, i + size);
@@ -655,16 +666,44 @@ async function citeEvents({ rpc, others, headers, A, retries, batch, accountId }
       } catch (e) { failed.push({ block: h.number, reason: String(e?.message ?? e).slice(0, 200) }); }
     }
   }
-  // Pin metadata per spec version.
   const byNum = new Map(headers.map((h) => [h.number, h]));
-  const pins = [], mdBySpec = new Map();
-  const specs = new Map();
-  for (const r of [...raws].sort((a, b) => a.number - b.number)) {
-    if (!r.runtime) continue;
-    const k = `${r.runtime.spec_name}/${r.runtime.spec_version}`;
-    if (!specs.has(k)) specs.set(k, r);
+  const B = headers.reduce((m, h) => Math.max(m, h.number), A.number);
+  // Executing :code (0.12.0): blake2_256(:code) in the state of header N-1 for each block N,
+  // read with a storage proof against that header's state_root (see events-proof.mjs).
+  const codeOn = codeMode !== "off";
+  const codeReads = new Map(), codeProofs = [];
+  for (const m of codeOn ? codeReadPlan({ from: A.number, to: B, headers, mode: codeMode }) : []) {
+    const h = byNum.get(m);
+    try {
+      const r = await readCodeAt(rpc, h, retries);
+      for (const other of others) {
+        let o = null;
+        try { o = await readCodeAt(other, h, 0); } catch { o = null; }
+        if (o && o.code_hash !== r.code_hash) throw new Error(`${hostOf(other.rpcUrl)} serves a different :code hash at #${m}; refusing to cite it`);
+      }
+      codeReads.set(m, r.code_hash);
+      codeProofs.push({ block_hash: h.hash, proof: r.proof });
+    } catch (e) {
+      if (/refusing/.test(String(e?.message))) throw e;
+      codeFailed.push({ block: m, reason: `:code at state #${m}: ${String(e?.message ?? e).slice(0, 160)}` });
+    }
   }
-  for (const [k, r] of specs) {
+  // Executing runtime per block: LastRuntimeUpgrade at N cross-checked against the parent's proven
+  // value, the digest items in the headers, the node's state_getRuntimeVersion and the :code hash.
+  const nodeRt = await nodeRuntimesAt(rpc, headers.filter((h) => h.number >= A.number), retries);
+  const checked = executingRuntimes({ raws, A, headers, nodeRuntimeByNumber: nodeRt, codeReads: codeOn ? codeReads : null, codeMode, B });
+  // One metadata pin per executing :code hash, read at the state that holds that code
+  // (the parent of the first block it executes). Same code -> same metadata; the spec number
+  // is only a label and is checked against the node's runtime version there.
+  const pins = [], mdByKey = new Map();
+  const firstOn = new Map();
+  for (const r of checked) {
+    const key = codeOn ? r.code?.hash : `${r.runtime?.spec_name}/${r.runtime?.spec_version}`;
+    if (r.executing.ok && (!codeOn || r.code?.ok) && r.runtime && !firstOn.has(key)) firstOn.set(key, r);
+  }
+  if (firstOn.size > MAX_CODE_PINS) throw new Error(`this window ran ${firstOn.size} different runtime codes; at most ${MAX_CODE_PINS} are pinned (narrow the window)`);
+  for (const [ch, r] of firstOn) {
+    const k = `${r.runtime.spec_name}/${r.runtime.spec_version}`;
     const parent = byNum.get(r.number - 1);
     if (!parent) continue;
     try {
@@ -675,25 +714,27 @@ async function citeEvents({ rpc, others, headers, A, retries, batch, accountId }
         try { om = await fetchMetadataAt(other, parent.hash); } catch { om = null; }
         if (om && om.md.hash !== m.md.hash) throw new Error(`${hostOf(other.rpcUrl)} serves different metadata for ${k} at #${parent.number}; refusing to cite it`);
       }
-      pins.push({ spec_name: r.runtime.spec_name, spec_version: r.runtime.spec_version, hash: m.md.hash, at: parent.hash, known_release_pin: KNOWN_METADATA[k] === m.md.hash });
-      mdBySpec.set(k, m.md);
+      pins.push({ ...(codeOn ? { code_hash: ch } : {}), spec_name: r.runtime.spec_name, spec_version: r.runtime.spec_version, hash: m.md.hash, at: parent.hash, known_release_pin: KNOWN_METADATA[k] === m.md.hash, ...(codeOn ? { known_release_code: KNOWN_CODE_HASHES[k] === ch } : {}) });
+      mdByKey.set(ch, m.md);
     } catch (e) {
       if (/refusing/.test(String(e?.message))) throw e;
-      failed.push({ block: r.number, reason: `metadata for ${k}: ${String(e?.message ?? e).slice(0, 160)}` });
+      failed.push({ block: r.number, reason: `metadata for ${codeOn ? `:code ${ch.slice(0, 12)}.. ` : ""}(${k}): ${String(e?.message ?? e).slice(0, 160)}` });
     }
   }
-  // Executing runtime per block (0.11.1): LastRuntimeUpgrade at N, cross-checked
-  // against the parent's proven value, the RuntimeEnvironmentUpdated digests in
-  // the headers, and the node's state_getRuntimeVersion.
-  const nodeRt = await nodeRuntimesAt(rpc, headers.filter((h) => h.number >= A.number), retries);
-  const checked = executingRuntimes({ raws, A, headers, nodeRuntimeByNumber: nodeRt });
   const instruments = Object.fromEntries(Object.entries(A.legs).map(([l, v]) => [v.instrument, l]));
-  const blocks = checked.map((r) => blockEvents(r, mdBySpec, accountId, instruments));
+  const blocks = checked.map((r) => blockEvents(r, mdByKey, accountId, instruments));
+  const codeBy = codeOn ? codeByHeight({ from: A.number, to: B, headers, reads: codeReads, mode: codeMode }) : null;
+  const swaps = codeOn ? detectCodeSwaps({ from: A.number, to: B, headers, codeBy, lruBy: lruByHeight({ raws, A }) }) : [];
   return {
     cite: {
-      keys: { events: SYSTEM_EVENTS_KEY, event_count: SYSTEM_EVENT_COUNT_KEY, last_runtime_upgrade: SYSTEM_LAST_RUNTIME_UPGRADE_KEY },
+      keys: { events: SYSTEM_EVENTS_KEY, event_count: SYSTEM_EVENT_COUNT_KEY, last_runtime_upgrade: SYSTEM_LAST_RUNTIME_UPGRADE_KEY, ...(codeOn ? { code: CODE_KEY } : {}) },
       metadata: pins,
       proofs: proofs.sort((a, b) => (a.block_hash < b.block_hash ? -1 : 1)),
+      ...(codeOn ? { code: {
+        mode: codeMode,
+        proofs: codeProofs.sort((a, b) => (a.block_hash < b.block_hash ? -1 : 1)),
+        failed: codeFailed.sort((a, b) => a.block - b.block),
+      } } : {}),
       failed: failed.sort((a, b) => a.block - b.block),
       // The node's state_getRuntimeVersion at A..B, as recorded when citing
       // (the node's word, not proven). Offline verify replays the cross-check
@@ -702,8 +743,23 @@ async function citeEvents({ rpc, others, headers, A, retries, batch, accountId }
         .map((h) => ({ block_hash: h.hash, ...nodeRt.get(h.number) }))
         .sort((a, b) => (a.block_hash < b.block_hash ? -1 : 1)),
     },
-    fold: { blocks, pins },
+    fold: { blocks, pins, ...(codeOn ? { code: { mode: codeMode, reads: [...codeReads.keys()], swaps } } : {}) },
   };
+}
+
+const MAX_CODE_PINS = 4;
+const CODE_CACHE = new Map(); // "<rpc url>|<block hash>" -> { code_hash, proof } (a finalized block's state never changes)
+/** One :code storage proof at a header, compacted (the multi-megabyte value dropped). Cached per node and block. */
+async function readCodeAt(rpc, h, retries) {
+  const key = `${rpc.rpcUrl ?? ""}|${h.hash}`;
+  const hit = CODE_CACHE.get(key);
+  if (hit) return hit;
+  const rep = await withRetries(() => rpc.call("state_getReadProof", [[CODE_KEY], h.hash]), retries);
+  if (String(rep?.at ?? h.hash).toLowerCase() !== h.hash) throw new Error("state_getReadProof answered for a different block");
+  const out = compactCodeProof(h, rep?.proof ?? []);
+  CODE_CACHE.set(key, out);
+  while (CODE_CACHE.size > 256) CODE_CACHE.delete(CODE_CACHE.keys().next().value);
+  return out;
 }
 
 /* ------------------------------- verifying ------------------------------- */
@@ -715,6 +771,7 @@ function shapeError(c) {
     if (!e || typeof e !== "object" || !Array.isArray(e.proofs) || !Array.isArray(e.metadata)) return "an events window proof needs events.proofs and events.metadata arrays";
     if (e.proofs.length > MAX_EVENT_BLOCKS) return `events.proofs holds at most ${MAX_EVENT_BLOCKS} blocks`;
     if (e.metadata.length > 4) return "events.metadata pins at most 4 runtime versions";
+    if (e.code !== undefined && (!e.code || typeof e.code !== "object" || !Array.isArray(e.code.proofs))) return "events.code needs a proofs array";
   } else if (c.events !== undefined) return "events are only allowed in an events window proof (window-proof@2)";
   if (!c.chain || !HASH_RE.test(String(c.chain.genesis_hash))) return "chain.genesis_hash must be a lowercase 0x hash";
   if (c.finality?.head !== "finalized") return "only finalized-head citations are accepted";
@@ -799,49 +856,42 @@ export async function verifyWindow(c, { rpcs = [], offline = false, requireSourc
       catch (e) { check(`events[${i}]: proof`, false, `#${h.number}: ${e.code ? `${e.code}: ` : ""}${e.message}`); return done("invalid"); }
     }
     check("events: storage proofs", true, `${raws.length} block(s): System::Events, EventCount and LastRuntimeUpgrade proven against each state_root`);
-    // One runtime per window (checked here, before any metadata is fetched).
+    // One runtime SPEC per window (checked here, before any metadata is fetched). Several :code
+    // hashes at that spec are allowed (a silent swap is recorded, not refused).
     const used = new Set(raws.filter((r) => r.runtime).map((r) => `${r.runtime.spec_name}/${r.runtime.spec_version}`));
     if (!check("events: one runtime", used.size <= 1, `blocks in the window ran ${[...used].join(", ")}; a runtime change inside a window fails closed`)) return done("invalid");
-    // Pins: shape, one per runtime a proven block ran, each anchored at a cited header in [from, to).
-    const pins = [];
-    const seen = new Set();
-    for (const [i, pin] of c.events.metadata.entries()) {
-      const k = `${pin?.spec_name}/${pin?.spec_version}`;
-      const at = byHash.get(String(pin?.at));
-      const ok = pin && typeof pin.spec_name === "string" && Number.isSafeInteger(pin.spec_version) && HASH_RE.test(String(pin.hash)) && !!at && at.number >= sA.number && at.number < sB.number && used.has(k) && !seen.has(k);
-      if (!check(`metadata[${i}]: pin`, ok, ok ? null : "malformed, duplicate or unused metadata pin, or its block is not a cited header in [from, to)")) return done("invalid");
-      seen.add(k); pins.push(pin);
-    }
-    const mdBySpec = new Map();
-    const given = [];
-    for (const m of [].concat(metadata ?? [])) { try { given.push(loadMetadata(m)); } catch { /* not metadata; ignored */ } }
-    const node = offline ? null : rpcs.find(Boolean) ?? null;
-    for (const pin of pins) {
-      const k = `${pin.spec_name}/${pin.spec_version}`;
-      const known = KNOWN_METADATA[k] === pin.hash;
-      if (node) {
-        let m;
-        try { m = await fetchMetadataAt(node, pin.at); }
-        catch (e) { check(`metadata ${k}`, false, `could not read metadata from ${hostOf(node.rpcUrl)}: ${String(e?.message ?? e).slice(0, 120)}`); return done("metadata_unavailable"); }
-        if (m.md.hash !== pin.hash || `${m.spec_name}/${m.spec_version}` !== k) {
-          check(`metadata ${k}`, false, `${hostOf(node.rpcUrl)} has ${m.spec_name}/${m.spec_version} with metadata ${m.md.hash} at #${byHash.get(pin.at).number}, not the pinned ${pin.hash}`);
-          return done("invalid");
-        }
-        check(`metadata ${k}`, true, `node metadata at #${byHash.get(pin.at).number} hashes to the pin${known ? " (also the release pin)" : ""}`);
-        mdBySpec.set(k, m.md);
-      } else {
-        const m = given.find((x) => x.hash === pin.hash) ?? MD_CACHE.get(pin.hash) ?? null;
-        if (!m) { check(`metadata ${k}`, false, `no metadata hashing to ${pin.hash} was supplied (pass the runtime metadata, or verify online)`); return done("metadata_unavailable"); }
-        check(`metadata ${k}`, true, `metadata supplied (or already loaded) hashes to the pin; not checked against a node${known ? " (matches the release pin)" : ""}`);
-        mdBySpec.set(k, m);
+
+    // :code reads (0.12.0): each a storage proof against the state_root of a cited header in [from, to].
+    // A citation without events.code is a 0.11 citation: decoded by spec, :code not proven.
+    let codeReads = null, codeMode = "digest";
+    const hasCode = c.events.code !== undefined;
+    if (hasCode) {
+      const cd = c.events.code;
+      const shapeOk = cd && typeof cd === "object" && CODE_MODES.includes(cd.mode) && Array.isArray(cd.proofs) && cd.proofs.length <= MAX_EVENT_BLOCKS + 1;
+      if (!check("code: shape", shapeOk, shapeOk ? null : `events.code needs mode (${CODE_MODES.join(" | ")}) and a proofs array`)) return done("invalid");
+      codeMode = cd.mode;
+      codeReads = new Map();
+      const seenHash = new Set();
+      for (const [i, p] of cd.proofs.entries()) {
+        const h = byHash.get(String(p?.block_hash ?? "").toLowerCase());
+        if (!check(`code[${i}]: header`, !!h && !seenHash.has(h.hash), h ? (seenHash.has(h.hash) ? "two :code proofs for one block" : null) : "a :code proof names a block with no header in the proof")) return done("invalid");
+        seenHash.add(h.hash);
+        if (!check(`code[${i}]: window`, h.number >= sA.number && h.number <= sB.number, `#${h.number} is outside [#${sA.number}, #${sB.number}]`)) return done("invalid");
+        let r;
+        try { r = codeHashAt(h, p.proof); }
+        catch (e) { check(`code[${i}]: proof`, false, `#${h.number}: ${e.code ? `${e.code}: ` : ""}${e.message}`); return done("invalid"); }
+        // one hash per height: a cited chain has one header per height (foldWindow also refuses two)
+        if (!check(`code[${i}]: one per height`, !codeReads.has(h.number), `two :code proofs at height ${h.number}`)) return done("invalid");
+        codeReads.set(h.number, r.code_hash);
       }
+      check("code: storage proofs", true, `${codeReads.size} state(s) in mode ${codeMode}: :code hash proven against each state_root`);
     }
+    const rtNode = offline ? null : rpcs.find(Boolean) ?? null;
+    const windowHeaders = headers.filter((h) => h.number >= sA.number && h.number <= sB.number);
     // Executing runtime per block (0.11.1), same cross-check as when citing.
     // Online, state_getRuntimeVersion is read at A..B from the verifying node;
     // offline it is not asked, and the node comparison is reported as unavailable
-    // (the proven LastRuntimeUpgrade and header-digest checks still run).
-    const rtNode = offline ? null : rpcs.find(Boolean) ?? null;
-    const windowHeaders = headers.filter((h) => h.number >= sA.number && h.number <= sB.number);
+    // (the proven LastRuntimeUpgrade, :code and header-digest checks still run).
     const recorded = new Map();
     if (c.events.node_runtime_versions !== undefined) {
       const arr = c.events.node_runtime_versions;
@@ -866,11 +916,53 @@ export async function verifyWindow(c, { rpcs = [], offline = false, requireSourc
       }
       nodeRt = new Map([...recorded, ...fresh]);
     }
-    const checked = executingRuntimes({ raws, A: sA, headers, nodeRuntimeByNumber: nodeRt });
-    const flagged = checked.filter((r) => !r.executing.ok);
-    check("events: executing runtime", true, `${checked.length - flagged.length} block(s) pinned to System::LastRuntimeUpgrade at the block and cross-checked${flagged.length ? `; ${flagged.length} flagged, not decoded` : ""}${rtNode ? "" : recorded.size ? " (recorded node runtime versions replayed: offline)" : " (node runtime version not recorded or asked: offline)"}`);
+    const checked = executingRuntimes({ raws, A: sA, headers, nodeRuntimeByNumber: nodeRt, codeReads, codeMode, B: sB.number });
+    const flagged = checked.filter((r) => !r.executing.ok || (r.code && !r.code.ok));
+
+    // Pins: shape, one per :code hash a proven block ran on (one per spec for a 0.11 citation), each anchored at a cited header.
+    const usedKeys = hasCode ? new Set(checked.filter((r) => r.executing.ok && r.code?.ok).map((r) => r.code.hash)) : used;
+    const codeBy = hasCode ? codeByHeight({ from: sA.number, to: sB.number, headers, reads: codeReads, mode: codeMode }) : null;
+    const pins = [];
+    const seen = new Set();
+    for (const [i, pin] of c.events.metadata.entries()) {
+      const k = hasCode ? String(pin?.code_hash) : `${pin?.spec_name}/${pin?.spec_version}`;
+      const at = byHash.get(String(pin?.at));
+      let ok = pin && typeof pin.spec_name === "string" && Number.isSafeInteger(pin.spec_version) && HASH_RE.test(String(pin.hash)) && !!at && at.number >= sA.number && at.number < sB.number && usedKeys.has(k) && !seen.has(k);
+      // The pinned state must be one whose :code hash is the pinned one (proven or carried).
+      if (ok && hasCode) ok = HASH_RE.test(k) && codeBy.get(at.number) === k;
+      if (!check(`metadata[${i}]: pin`, ok, ok ? null : "malformed, duplicate or unused metadata pin, or its block is not a cited header in [from, to) whose proven :code hash is the pinned one")) return done("invalid");
+      seen.add(k); pins.push(pin);
+    }
+    const mdBySpec = new Map();
+    const given = [];
+    for (const m of [].concat(metadata ?? [])) { try { given.push(loadMetadata(m)); } catch { /* not metadata; ignored */ } }
+    const node = offline ? null : rpcs.find(Boolean) ?? null;
+    for (const pin of pins) {
+      const k = `${pin.spec_name}/${pin.spec_version}`;
+      const mk = hasCode ? pin.code_hash : k;
+      const label = hasCode ? `${k} :code ${pin.code_hash.slice(0, 12)}..` : k;
+      const known = KNOWN_METADATA[k] === pin.hash;
+      if (node) {
+        let m;
+        try { m = await fetchMetadataAt(node, pin.at); }
+        catch (e) { check(`metadata ${label}`, false, `could not read metadata from ${hostOf(node.rpcUrl)}: ${String(e?.message ?? e).slice(0, 120)}`); return done("metadata_unavailable"); }
+        if (m.md.hash !== pin.hash || `${m.spec_name}/${m.spec_version}` !== k) {
+          check(`metadata ${label}`, false, `${hostOf(node.rpcUrl)} has ${m.spec_name}/${m.spec_version} with metadata ${m.md.hash} at #${byHash.get(pin.at).number}, not the pinned ${pin.hash}`);
+          return done("invalid");
+        }
+        check(`metadata ${label}`, true, `node metadata at #${byHash.get(pin.at).number} hashes to the pin${known ? " (also the release pin)" : ""}`);
+        mdBySpec.set(mk, m.md);
+      } else {
+        const m = given.find((x) => x.hash === pin.hash) ?? MD_CACHE.get(pin.hash) ?? null;
+        if (!m) { check(`metadata ${label}`, false, `no metadata hashing to ${pin.hash} was supplied (pass the runtime metadata, or verify online)`); return done("metadata_unavailable"); }
+        check(`metadata ${label}`, true, `metadata supplied (or already loaded) hashes to the pin; not checked against a node${known ? " (matches the release pin)" : ""}`);
+        mdBySpec.set(mk, m);
+      }
+    }
+    check("events: executing runtime", true, `${checked.length - flagged.length} block(s) pinned to ${hasCode ? "the proven :code hash at the parent state" : "System::LastRuntimeUpgrade at the block"} and cross-checked${flagged.length ? `; ${flagged.length} flagged, not decoded` : ""}${rtNode ? "" : recorded.size ? " (recorded node runtime versions replayed: offline)" : " (node runtime version not recorded or asked: offline)"}`);
     const instruments = Object.fromEntries(Object.entries(sA.legs).map(([l, v]) => [v.instrument, l]));
-    evFold = { blocks: checked.map((r) => blockEvents(r, mdBySpec, accountId, instruments)), pins };
+    const swaps = hasCode ? detectCodeSwaps({ from: sA.number, to: sB.number, headers, codeBy, lruBy: lruByHeight({ raws, A: sA }) }) : [];
+    evFold = { blocks: checked.map((r) => blockEvents(r, mdBySpec, accountId, instruments)), pins, ...(hasCode ? { code: { mode: codeMode, reads: [...codeReads.keys()], swaps } } : {}) };
   }
 
   // 3. Extrinsics.

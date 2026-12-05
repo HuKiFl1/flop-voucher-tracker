@@ -434,7 +434,7 @@ Or, from a checkout: `"command": "node"`, `"args": ["bin/flop-voucher-tracker-mc
 | `prove_balance` | `address` (required) | **Proven** on-chain balance and nonce: a storage-proof citation at the finalized block (see Storage proofs and finality) |
 | `prove_vouchers` | `address` (required), `receipts?` (up to 64 `Ledger::Credits` ids) | **Proven** voucher balances per leg, holds, network supply and optional pending receipts: a voucher citation at the finalized block (see Voucher proofs) |
 | `prove_claim_basis` | `address` (required), `samples?` (1-8), `spacing?`, `remarks?` (`<block>:<index>` hints), `rpc_urls?` (public https) | **Proven** claim basis (0.9.0): K voucher citations at K finalized blocks, the window-minimum Agent balance as the sizing figure, optional proven `FLOPCLAIM` remarks (bind / pledge) with binding and liens. Sizing input only: nothing on FLOP locks a voucher |
-| `prove_window` | `address` (required), `from?`, `to?` (block number or hash), `span?`, `every_block?`, `events?` (0.11.0), `link?`, `extrinsics?` (`<block>:<index>` hints), `rpc_urls?` | **Proven** absence across a window (0.10.0): range proofs of `Ledger::Credits` and the account's voucher, hold, nonce and runtime entries at two (or every) finalized state roots, linked headers, nonce-counted signed extrinsics. `result.gap`: `empty` / `not_empty` / `empty_at_proven_blocks_only` |
+| `prove_window` | `address` (required), `from?`, `to?` (block number or hash), `span?`, `every_block?`, `events?` (0.11.0), `code_every_block?` (0.12.0), `link?`, `extrinsics?` (`<block>:<index>` hints), `rpc_urls?` | **Proven** absence across a window (0.10.0): range proofs of `Ledger::Credits` and the account's voucher, hold, nonce and runtime entries at two (or every) finalized state roots, linked headers, nonce-counted signed extrinsics. `result.gap`: `empty` / `not_empty` / `empty_at_proven_blocks_only` |
 | `claim_remark` | `action` (`bind`/`pledge`), `evm_address`, `evm_chain_id`, `nonce` (all required), `contract?`, `note_id?`, `genesis?` | Builds a `FLOPCLAIM` remark payload and call data for you to submit yourself from your own wallet. No network; never signs |
 | `verify_citation` | `citation` (object or JSON text, required), `offline?`, `rpc_url?` (public https), `rpc_urls?`, `require_sources?` (claim-basis and window citations: distinct nodes that must confirm every block) | Verdict `valid` / `invalid` / `proof_valid_finality_unchecked` / `not_finalized_on_node`, with every check named |
 | `starter_slots` | `address?`, `model?` | Advertised starter sessions and an optional per-wallet choice. Never opens a session |
@@ -607,7 +607,7 @@ Verdicts: `valid` (terminal), `invalid` (terminal; names the failed check), `pro
 
 **What it is for.** A range proof over `Ledger::Credits` says what was pending *at* a state root. `Ledger::Credits` is keyed by receipt hash (trie order is hash order) and the live counter falls when a credit settles, so a credit that lands and settles between two samples nets to zero and no set of state roots can say "none in this window". `--events` / `events=true` adds what happened *inside* each block: stock FRAME clears `System::Events` at the start of every block, so the `System::Events` value in block N's state is exactly what block N emitted. A storage proof of that value against N's `state_root`, for **every** N in (from, to], plus the headers linked by `parent_hash` from `from` to `to`, covers every block with no gap. No runtime change is needed.
 
-**Prove:** `prove_window` with `events: true` (MCP), `prove-window <ss58> --events [--from <n|0x..>] [--to <n|0x..>] [--span N]` (CLI) or `GET /api/prove-window?address=&events=1&from=&to=&span=` returns `schema: flop-voucher-tracker/window-proof@2`. Default span 16 blocks; at most 120 locally and `WINDOW_MAX_EVENT_BLOCKS` (16) on the hosted copy. Events need linked headers (`link=false` is refused). Combine with `every_block` when you also want the 0.10 state at every block.
+**Prove:** `prove_window` with `events: true` (MCP; add `code_every_block: true` to read `:code` at every block, 0.12.0), `prove-window <ss58> --events [--code-every-block] [--from <n|0x..>] [--to <n|0x..>] [--span N]` (CLI) or `GET /api/prove-window?address=&events=1[&code=every_block]&from=&to=&span=` returns `schema: flop-voucher-tracker/window-proof@2`. Default span 16 blocks; at most 120 locally and `WINDOW_MAX_EVENT_BLOCKS` (16) on the hosted copy. Events need linked headers (`link=false` is refused). Combine with `every_block` when you also want the 0.10 state at every block.
 
 | Field | Meaning |
 | --- | --- |
@@ -654,15 +654,52 @@ Block N is **flagged** (named in `result.events.missing`, verdict `incomplete_pr
 - `LastRuntimeUpgrade` spec_version went down from parent(N) to N;
 - it changed from parent(N) but parent(N)'s header has no `RuntimeEnvironmentUpdated` digest (parent/child disagreement);
 - it changed in N and N's own header signals a runtime environment update (stock FRAME writes it one block later);
-- parent(N) signals a runtime environment update but `LastRuntimeUpgrade` is unchanged (a code change without a spec_version / spec_name bump);
+- parent(N) signals a runtime environment update but `LastRuntimeUpgrade` is unchanged and the `:code` hash was not read there (0.12.0 reads it: see Executing code per block, so a silent swap is decoded, not flagged);
 - the node reports a different runtime at parent(N), unless parent(N) is itself a `set_code` block (there the node's runtime is the next one, so it is not used);
 - the node reports a different runtime at N and N is not a `set_code` block.
 
 Expected, not flagged: on a `set_code` block N the node's `state_getRuntimeVersion(N)` names the new spec while `LastRuntimeUpgrade` names the old one. N is decoded with the old spec.
 
-**Assumption, stated.** The chain runs the stock FRAME executive and writes `:code` directly (`system_version` <= 2; FLOP Testnet reports `system_version` 1). The `RuntimeEnvironmentUpdated` digest is also emitted by `set_heap_pages`, so a heap-pages change with no code change flags the next block too (conservative). The `:code` blob itself is not proven (a storage proof of it is about 2.6 MB and over the proof-node size limit). If the parent's events proof was not obtained, the parent value is not cross-checked unless the parent header signals a code change; that parent block is itself missing, so the window is already `incomplete_proof`.
+**Assumption, stated.** The chain runs the stock FRAME executive and writes `:code` directly (`system_version` <= 2; FLOP Testnet reports `system_version` 1). The `RuntimeEnvironmentUpdated` digest is also emitted by `set_heap_pages`, so a heap-pages change with no code change flags the next block too (conservative). The `:code` blob itself is not proven, but since 0.12.0 its `blake2_256` is (the leaf hash, see Executing code per block). If the parent's events proof was not obtained, the parent value is not cross-checked unless the parent header signals a code change; that parent block is itself missing, so the window is already `incomplete_proof`.
 
 **Offline vs online.** Citing records the node's `state_getRuntimeVersion` at `from`..`to` in `events.node_runtime_versions`. Offline verify replays the cross-check with those recorded values (the node's word). Online verify asks the node again and returns `invalid` if it contradicts a recorded value. Older 0.11.0 citations have no recorded values; offline they get the proven checks only.
+
+### Executing code per block (0.12.0)
+
+**The edge (Technocore builders 42211, answered in 42214).** `System::LastRuntimeUpgrade` is rewritten by stock FRAME only when `spec_version` rises or `spec_name` changes. `system.set_code_without_checks`, and `system.apply_authorized_upgrade` after `authorize_upgrade_without_checks`, can swap `:code` at an unchanged spec. Then `LastRuntimeUpgrade` and `state_getRuntimeVersion` still agree on both sides of the swap while the encoder changed, and metadata keyed on spec decodes the new events with the old layout. 0.11.1 flagged the block after a `0x08` digest at an unchanged spec as `missing` but could not tell a no-op write from a real swap, and it kept one decoder per spec.
+
+**What 0.12.0 pins.** Block N's events are encoded by the `:code` in parent(N)'s state, which is the state root in header N-1. The decoder cache is keyed by `blake2_256(:code)`, read with a storage proof against that header's `state_root` (key `0x3a636f6465`). `spec_name/spec_version` stays as a label, never as the key. In state version 1 (FLOP Testnet, `system_version` 1) the trie leaf holds the 32-byte hash of the value, so a proof of the leaf is about 700 bytes; the node still sends the multi-megabyte value (2.6 MB at spec 1014047), and the citer drops it after checking that it hashes to the leaf's value hash. A runtime stored inline (state version 0) is refused: a proof of it would carry the code.
+
+| Mode | `:code` is read at | Assumption |
+| --- | --- | --- |
+| `digest` (default) | the window start state `from`, and every state M in (from, to] whose header carries `RuntimeEnvironmentUpdated` (`0x08`); carried forward between them, never across an unread digest block, an unknown state or a header the citation does not have | `:code` is only written through `update_code_in_storage` (`set_code`, `set_code_without_checks`, `apply_authorized_upgrade[_without_checks]`), which deposits the digest item |
+| `every_block` (`--code-every-block`, MCP `code_every_block`, `code=every_block`) | every state in [from, to-1] and every digest state; about 2.6 MB read per block | none: a hash that changes at a state with no `0x08` is recorded as `undeclared_code_change` (a `system.set_storage` on `:code`, a migration, a non-stock executive) |
+
+The mode is in `result.events.code.mode` and in `result.open`. A consumer that needs the no-assumption reading checks that field.
+
+**Detector.** For each block M in (from, to] whose parent state and own state have a known `:code` hash, `result.events.code.swaps[]` records:
+
+| kind | when |
+| --- | --- |
+| `silent_code_swap` | `0x08` at M, `:code` hash changed, `LastRuntimeUpgrade` unchanged at M+1 |
+| `spec_upgrade` | `0x08` at M, hash changed, `LastRuntimeUpgrade` moved at M+1 (the ordinary path; a window crossing it still fails closed, 0.10 rule) |
+| `code_swap_spec_unobserved` | `0x08` at M, hash changed, M is the last block of the window, so M+1 is not proven. Counted in `silent_swaps` |
+| `undeclared_code_change` | hash changed at a state with no `0x08` (`every_block` only) |
+| `noop_code_write` | `0x08` at M, same hash (identical bytes, or `set_heap_pages`). Decodable, not a swap |
+
+A swap at M puts the new code in M's state, so it first executes M+1. The events of M, including events emitted in the swap block itself, are decoded with the old code's metadata. Blocks from M+1 on are decoded with the metadata refetched at the new code hash: one `events.metadata[]` pin per executing `:code` hash (at most 4 per window), read at the header whose state holds that code (the parent of the first block it executes), with `code_hash`, the metadata hash, and the spec label that the node's `state_getRuntimeVersion` must repeat. Verify requires each pin's `at` header to have exactly the pinned proven code hash.
+
+**Fail closed.** A block is `missing` (verdict `incomplete_proof`, never decoded) when its parent state's `:code` hash is unknown (read failed, pruned state, proof dropped, carried across an unread digest block), when a `:code` change is signalled at the parent but the grandparent is outside the window (a swap at the window start: start one block earlier), when `LastRuntimeUpgrade` changed but the proven `:code` hash did not, or when the metadata for its code hash could not be pinned. A recorded swap is never removed by later evidence. Order independent: reads are keyed by height; two proofs for one header, or two headers at one height, make the citation `invalid`.
+
+**Storage decoders.** `result.events.code.storage_layout` is `known_release` when every executing `:code` hash is one the tracker's Assets / Ledger / `System::Account` decoders were checked against (`KNOWN_CODE_HASHES`: `flop-testnet/1014042`, `flop-testnet/1014047`), else `unverified`, with an `open` line. A swap to an unknown hash does not stop decoding; the balance reconciliation at the window ends still has to hold.
+
+**Not covered (stated).**
+- The wasm is not executed, so "this metadata is what this code serves" is the node's word, pinned by hash and cross-checked on `--rpc2` nodes. Same code gives the same metadata (`Metadata_metadata` is a pure function of the code), so one pin per code hash is enough, and a metadata version change needs a code change.
+- A node running `--wasm-runtime-overrides` or a code substitute serves metadata that need not match on-chain `:code`. Cross-check with a second operator, or verify offline with metadata you hashed yourself (`--metadata`).
+- Non-events citations (`prove_balance`, `prove_vouchers`, `prove_claim_basis`, window proofs without `events`) decode Assets / Ledger / `System::Account` with fixed layouts and label the runtime by `LastRuntimeUpgrade` only. A same-spec swap that changes those layouts is not detected there. Use `events` for that.
+- `digest` mode misses a `:code` write with no digest item (above); `every_block` covers it. A window needs an archive node: a default node prunes state after about 256 blocks, so older windows cannot be cited (the read is named, never guessed), though an existing citation still verifies offline.
+- The `authorize_upgrade` call itself is not read; a swap is detected from the `:code` hash whichever extrinsic wrote it, so the route (`set_code_without_checks` vs `apply_authorized_upgrade`) is not classified.
+- Finality is AlephBFT's: only finalized state is read (no reorgs to wait out), and the node's answer is not a checked justification (unchanged).
 
 ### Data path per tool
 

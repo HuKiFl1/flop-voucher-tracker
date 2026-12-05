@@ -14,7 +14,7 @@
 //   at the finalized block (a voucher citation); optional pending receipts by Ledger::Credits id.
 // flop-voucher-tracker prove-claim-basis <ss58> [--samples K] [--spacing M] [--remark block:index ...] [--rpc2 <https url>]
 //   — claim basis: K finalized voucher samples (window minimum), optional proven FLOPCLAIM remarks (bind / pledge).
-// flop-voucher-tracker prove-window <ss58> [--from N|0x..] [--to N|0x..] [--span N] [--every-block] [--events] [--link|--no-link] [--extrinsic block:index ...] [--rpc2 <https url>]
+// flop-voucher-tracker prove-window <ss58> [--from N|0x..] [--to N|0x..] [--span N] [--every-block] [--events [--code-every-block]] [--link|--no-link] [--extrinsic block:index ...] [--rpc2 <https url>]
 //   — window proof: proven absence across blocks (from, to] (Merkle range proofs at two or every state root, linked headers, nonce accounting;
 //     --events adds a System::Events storage proof at every block, decoded with metadata pinned per spec version).
 // flop-voucher-tracker claim-remark --action bind|pledge --evm 0x.. --evm-chain-id N --nonce N [--contract 0x..] [--note 0x..]
@@ -46,7 +46,7 @@ const usage = () => {
     "  flop-voucher-tracker prove <ss58>[,<ss58>...]",
     "  flop-voucher-tracker prove-vouchers <ss58> [--receipts <0xid,0xid...>]",
     "  flop-voucher-tracker prove-claim-basis <ss58> [--samples K] [--spacing M] [--remark <block:index>]... [--rpc2 <https url>]",
-    "  flop-voucher-tracker prove-window <ss58> [--from <n|0x..>] [--to <n|0x..>] [--span N] [--every-block] [--events] [--link|--no-link] [--extrinsic <block:index>]... [--rpc2 <https url>]",
+    "  flop-voucher-tracker prove-window <ss58> [--from <n|0x..>] [--to <n|0x..>] [--span N] [--every-block] [--events [--code-every-block]] [--link|--no-link] [--extrinsic <block:index>]... [--rpc2 <https url>]",
     "  flop-voucher-tracker claim-remark --action bind|pledge --evm <0x..> --evm-chain-id <n> --nonce <n> [--contract <0x..>] [--note <0x..>]",
     "  flop-voucher-tracker verify <citation.json|-> [--offline] [--metadata <file>] [--rpc <https url>] [--rpc2 <https url>] [--require-sources <n>]",
     "  flop-voucher-tracker mcp [--serve]",
@@ -122,7 +122,7 @@ if (cmd === "mcp") {
     const ref = (name) => { const v = flag(name); if (v == null) return null; if (/^0x[0-9a-fA-F]{64}$/.test(v)) return v.toLowerCase(); if (/^\d+$/.test(v)) return Number(v); console.log(JSON.stringify({ error: `${name} must be a block number or 0x block hash` })); process.exit(2); };
     try {
       const citation = await app.proveWindow(addresses, {
-        from: ref("--from"), to: ref("--to"), span: intFlag("--span") ?? null, everyBlock: args.includes("--every-block"), events: args.includes("--events"),
+        from: ref("--from"), to: ref("--to"), span: intFlag("--span") ?? null, everyBlock: args.includes("--every-block"), events: args.includes("--events"), codeEveryBlock: args.includes("--code-every-block"),
         link: args.includes("--link") ? true : args.includes("--no-link") ? false : null,
         extrinsics: multi("--extrinsic"), rpcUrls: multi("--rpc2"),
       });

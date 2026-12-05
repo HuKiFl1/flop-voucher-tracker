@@ -236,10 +236,11 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
    * Ledger::Credits and Ledger::Instruments plus the account's voucher, hold, nonce and runtime entries at two
    * state roots (or every block with everyBlock), linked headers, and optional signed-extrinsic hints counted
    * against the nonce. Shares the claim-basis concurrency cap. Throws on bad input, a refusal or RPC failure.
+   * codeEveryBlock (0.12.0): read :code at every state, not only at RuntimeEnvironmentUpdated blocks (about 2.6 MB read per block).
    * events (0.11.0): also a System::Events read proof at every block in (from, to], decoded with metadata pinned
    * per spec version (at most windowMaxEventBlocks blocks; 16 on the hosted copy; default span 16).
    */
-  async function proveWindow(addressParam = "", { from = null, to = null, span = null, everyBlock = false, link = null, extrinsics = [], rpcUrls = [], events = false } = {}) {
+  async function proveWindow(addressParam = "", { from = null, to = null, span = null, everyBlock = false, link = null, extrinsics = [], rpcUrls = [], events = false, codeEveryBlock = false } = {}) {
     if (config.demo) throw new Error("demo mode: no chain read, so no proof");
     const { valid, invalid } = parseAddressList(addressParam, { max: 1 });
     if (invalid.length) throw new Error(`not a valid SS58 address: ${invalid[0].address} (${invalid[0].reason})`);
@@ -254,7 +255,7 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     if (claimInflight >= Math.max(1, config.claimBasisMaxConcurrent ?? 2)) throw new Error("busy: too many claim-basis or window proofs in flight; retry shortly");
     claimInflight++;
     try {
-      const c = await citeWindow(valid[0], { rpc: events ? eventsRpc : chainRpc, crossRpcs: cross, now, from, to, span, everyBlock: !!everyBlock, link, extrinsics: hints, maxDense: cap, events: !!events, maxEvents: evCap });
+      const c = await citeWindow(valid[0], { rpc: events ? eventsRpc : chainRpc, crossRpcs: cross, now, from, to, span, everyBlock: !!everyBlock, link, extrinsics: hints, maxDense: cap, events: !!events, maxEvents: evCap, codeMode: codeEveryBlock ? "every_block" : "digest" });
       return c;
     } finally { claimInflight--; }
   }
@@ -1022,6 +1023,7 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
             from: num("from"), to: num("to"), span: q.get("span") ? Number(q.get("span")) : null,
             everyBlock: q.get("every_block") === "1" || q.get("every_block") === "true",
             events: q.get("events") === "1" || q.get("events") === "true",
+            codeEveryBlock: q.get("code") === "every_block",
             link: q.get("link") == null ? null : q.get("link") === "1" || q.get("link") === "true",
             extrinsics: q.get("extrinsics") ?? "",
             rpcUrls: q.get("rpc2") ?? "",
