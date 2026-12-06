@@ -1,6 +1,7 @@
 // 0.11.0 wiring: app, MCP tool, HTTP route, hosted cap and the CLI for events
 // window proofs, over the synthetic linked chain. No network.
 import { test } from "node:test";
+import { synEnv } from "./helpers/synthetic-chain-spec.mjs";
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -89,19 +90,19 @@ test("HTTP /api/prove-window?events=1 answers an events citation", async () => {
 });
 
 test("CLI: --events is listed; verify --offline needs --metadata (exit 3 without, 3 unchecked with, 1 tampered)", async () => {
-  const help = execFileSync(process.execPath, ["src/cli.mjs", "--help"], { cwd: root, encoding: "utf8" });
+  const help = execFileSync(process.execPath, ["src/cli.mjs", "--help"], { cwd: root, encoding: "utf8", env: synEnv() });
   assert.match(help, /--events/); assert.match(help, /--metadata <file>/);
   const { app, dir } = setup();
   const c = await app.proveWindow(ALICE, { from: 100, events: true });
   clearMetadataCache();
   const f = join(dir, "w.json"); writeFileSync(f, JSON.stringify(c));
   const md = join(dir, "md.scale.gz"); writeFileSync(md, gzipSync(syntheticMetadata()));
-  const r0 = spawnSync(process.execPath, ["src/cli.mjs", "verify", f, "--offline"], { cwd: root, encoding: "utf8" });
+  const r0 = spawnSync(process.execPath, ["src/cli.mjs", "verify", f, "--offline"], { cwd: root, encoding: "utf8", env: synEnv() });
   assert.equal(r0.status, 3); assert.equal(JSON.parse(r0.stdout).verdict, "metadata_unavailable");
-  const r1 = spawnSync(process.execPath, ["src/cli.mjs", "verify", f, "--offline", "--metadata", md], { cwd: root, encoding: "utf8" });
+  const r1 = spawnSync(process.execPath, ["src/cli.mjs", "verify", f, "--offline", "--metadata", md], { cwd: root, encoding: "utf8", env: synEnv() });
   assert.equal(r1.status, 3); assert.equal(JSON.parse(r1.stdout).verdict, "proof_valid_finality_unchecked");
   const t = JSON.parse(JSON.stringify(c)); t.result.events.verdict = "complete_empty"; writeFileSync(f, JSON.stringify(t));
-  const r2 = spawnSync(process.execPath, ["src/cli.mjs", "verify", f, "--offline", "--metadata", md], { cwd: root, encoding: "utf8" });
+  const r2 = spawnSync(process.execPath, ["src/cli.mjs", "verify", f, "--offline", "--metadata", md], { cwd: root, encoding: "utf8", env: synEnv() });
   assert.equal(r2.status, 1);
 });
 

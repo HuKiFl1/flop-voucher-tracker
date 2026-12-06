@@ -215,8 +215,12 @@ test("citeAccounts builds a citation from the finalized head and it verifies", a
   assert.equal(c.block.hash, st.hash);
   assert.equal(c.items[1].decoded.free, "42");
   assert.equal(c.items[2].value, null);
-  assert.equal(c.code.storage_layout, "unverified");
+  assert.equal(c.code.storage_layout, "verified_by_execution");
   assert.ok(c.code.executing_hash);
+  assert.equal(c.code.runtime.code_hash, c.code.executing_hash);
+  assert.equal(c.code.runtime.metadata_source, "local_execution");
+  assert.equal(c.chain.spec_version, 1014042);
+  assert.equal(c.chain_spec.code_substitutes, 0);
   assert.equal((await verifyCitation(c, { rpc })).verdict, "valid");
   // A pre-0.12 citation with no code field still verifies.
   const { code, ...old } = c;

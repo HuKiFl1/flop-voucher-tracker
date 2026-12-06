@@ -105,3 +105,4 @@ NODE_ENV=production HOST=127.0.0.1 PORT=8787 node server/index.mjs
 ```
 
 Then open `/` and `GET /api/health`. Use `HOST=0.0.0.0` only when you intend to accept connections beyond the local machine.
+- Runtime execution (0.13.0): each distinct executing `:code` hash is executed once per process (about 1.5 s at spec 1014047, in a worker thread with the module's minimum memory plus 128 MiB; cached by code hash, 32 entries). The blob is the same 2.6 MB value the `:code` read already transfers. Needs Node.js 22.15+. `FVT_CHAIN_SPEC` points at a raw chain spec for a genesis other than the pinned FLOP Testnet one; a spec with `codeSubstitutes` stops the server at start.

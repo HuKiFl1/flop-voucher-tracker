@@ -1,4 +1,4 @@
-// Synthetic FLOP voucher state for tests: a made-up chain (genesis 0x5e..),
+// Synthetic FLOP voucher state for tests: a made-up chain (genesis from test/helpers/synthetic-chain-spec.mjs),
 // the well-known public Substrate dev keys Alice and Bob, three instruments,
 // their Assets entries and a few pending Ledger::Credits. Nothing here is a
 // real account, receipt or transaction.
@@ -10,9 +10,14 @@ import { keys, encode, LEGS } from "../../src/voucher-proof.mjs";
 import { accountId32ToSs58 } from "../../src/ss58.mjs";
 import { buildTrie } from "./synthetic-trie.mjs";
 import { CODE_KEY } from "../../src/events-proof.mjs";
+import { blake2_256 } from "../../src/hashing.mjs";
+import { syntheticCode, specOfLabel } from "./synthetic-runtime.mjs";
+import { syntheticMetadata } from "./synthetic-metadata.mjs";
 
 const h = (s) => "0x" + createHash("sha256").update(s).digest("hex");
-export const SYN_GENESIS = h("synthetic-genesis");
+import { SYN_SPEC_GENESIS } from "./synthetic-chain-spec.mjs";
+/** Genesis of the synthetic chain spec (recomputed from its storage, registered for the codeSubstitutes check). */
+export const SYN_GENESIS = SYN_SPEC_GENESIS;
 // Public dev keys (sr25519 //Alice, //Bob), used by every Substrate dev chain.
 export const ALICE_ID = "0xd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d";
 export const BOB_ID = "0x8eaf04151687736326c9fea17e25fc5287613693c912909cb226aa4794f26a48";
@@ -42,7 +47,10 @@ export function credits(genesis = SYN_GENESIS) {
  *   creditNames        which credits exist in state (default all six)
  *   instrumentCount    value stored in CounterForInstruments (default 3)
  *   onHold             Alice's agent hold in units (default 0, i.e. absent)
- *   code               label of the :code in this state (default "code-spec-1014042")
+ *   code               label of the :code in this state (default "code-spec-1014042"); a real
+ *                      synthetic wasm runtime (synthetic-runtime.mjs) running spec <n> for "code-spec-<n>"
+ *   codeOpts           extra syntheticCode options (metaOpts, mode, spec_version, ...)
+ *   rawCode            exact bytes stored at :code instead (e.g. a corrupted blob)
  *   noCode             omit the :code key
  *   wideAccount        store Assets::Account with trailing bytes (layout change)
  *   systemAccount      include System::Account for Alice (80-byte AccountInfo)
@@ -65,9 +73,12 @@ export function syntheticState(opts = {}) {
   entries.push([keys.account(INSTR.agent, BOB_ID), encode.assetAccount({ balance: 988n * E - 345n })]);
   if (opts.onHold) entries.push([keys.onHold(INSTR.agent, ALICE_ID), encode.u128(opts.onHold)]);
   for (const n of names) entries.push([keys.credit(cs[n].id), encode.credit(cs[n].v)]);
+  let runtime = null;
   if (!opts.noCode) {
     const label = opts.code ?? "code-spec-1014042";
-    entries.push([CODE_KEY, Buffer.from(`synthetic runtime code :: ${label} :: `.padEnd(64, "x"))]);
+    runtime = runtimeInfo(label, opts.codeOpts);
+    if (opts.rawCode) runtime = { ...runtime, blob: Buffer.from(opts.rawCode), hash: toHex(blake2_256(Buffer.from(opts.rawCode))) };
+    entries.push([CODE_KEY, runtime.blob]);
   }
   if (opts.wideAccount) {
     const i = entries.findIndex(([k]) => k === keys.account(INSTR.agent, ALICE_ID));
@@ -82,7 +93,18 @@ export function syntheticState(opts = {}) {
   }
   const { root, nodes } = buildTrie(entries);
   const block = { number: 1000, parent_hash: h("parent"), state_root: root, extrinsics_root: h("extrinsics"), digest_logs: [] };
-  return { block, hash: headerHash(block), nodes, credits: cs, entries };
+  return { block, hash: headerHash(block), nodes, credits: cs, entries, runtime };
+}
+
+/** A synthetic runtime for a code label: its blob, and what an honest node answers for it. */
+export function runtimeInfo(label, codeOpts = {}) {
+  const o = { spec_version: specOfLabel(label), ...(codeOpts ?? {}) };
+  const blob = syntheticCode(label, o);
+  return {
+    label, blob, hash: toHex(blake2_256(blob)),
+    metadata: o.metadata ?? syntheticMetadata(o.metaOpts ?? {}),
+    version: { specName: o.spec_name ?? "flop-testnet", specVersion: o.spec_version, transactionVersion: o.transaction_version === undefined ? 2 : o.transaction_version, stateVersion: 1 },
+  };
 }
 
 const rpcHeader = (b) => ({ parentHash: b.parent_hash, number: "0x" + b.number.toString(16), stateRoot: b.state_root, extrinsicsRoot: b.extrinsics_root, digest: { logs: b.digest_logs } });
@@ -94,6 +116,10 @@ const rpcHeader = (b) => ({ parentHash: b.parent_hash, number: "0x" + b.number.t
  *   canonical        hash the node reports at the block's height
  *   genesis          genesis the node reports
  *   keysPaged        override for state_getKeysPaged
+ *   metadata         hex the node answers to state_getMetadata (default: what the state's runtime executes to)
+ *   runtimeVersion   what the node answers to state_getRuntimeVersion (default: the state's runtime's)
+ *   syncSpec         answer to sync_state_genSyncSpec (default: Method not found)
+ *   codeBlob         hex the node serves for state_getStorage(:code) (default: the state's :code)
  */
 export function syntheticRpc(st, ctl = {}) {
   const url = "https://rpc.synthetic";
@@ -116,10 +142,13 @@ export function syntheticRpc(st, ctl = {}) {
         return ok({ at: params?.[1], proof: st.nodes });
       }
       case "state_getStorage": {
+        if (params?.[0] === CODE_KEY && ctl.codeBlob !== undefined) return ok(ctl.codeBlob);
         const e = st.entries.find(([k]) => k === params?.[0]);
         return ok(e ? toHex(e[1]) : null);
       }
-      case "state_getRuntimeVersion": return ok({ specName: "synthetic", specVersion: 1, stateVersion: 1 });
+      case "state_getMetadata": return ok(ctl.metadata ?? (st.runtime ? toHex(st.runtime.metadata) : null));
+      case "state_getRuntimeVersion": return ok(ctl.runtimeVersion ?? st.runtime?.version ?? null);
+      case "sync_state_genSyncSpec": return ctl.syncSpec ? ok(ctl.syncSpec) : fail;
       case "state_getKeysPaged":
         return ok(ctl.keysPaged ?? LEGS.map((l) => keys.instrument(INSTR[l])));
       default: return fail;

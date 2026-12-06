@@ -54,15 +54,17 @@ test("live: events window on FLOP Testnet; every block proven or named; a found 
   assert.ok(["valid", "not_finalized_on_node"].includes(v2.verdict));
 });
 
-test("live: :code hash pinned across the real set_code block 745004 (public chain data): swap recorded, both runtimes are known releases", { skip: !LIVE && "set FVT_LIVE=1", timeout: 30 * 60_000 }, async () => {
+test("live: :code hash pinned across the real set_code block 745004 (public chain data): swap recorded, both runtimes are known releases and execute locally to their release metadata", { skip: !LIVE && "set FVT_LIVE=1", timeout: 30 * 60_000 }, async () => {
   const rpc = retryingRpc(createRpc({ rpcUrl: process.env.FLOP_RPC_URL ?? DEFAULT_RPC_URL, timeoutMs: 120_000 }), 3);
   // 745001..745004 ends at the set_code block (spec 1014042 executes all of it); 745005.. runs 1014047.
   const before = await citeWindow(DEV_ALICE, { rpc, from: 745001, to: 745004, events: true, eventsBatch: 1, retries: 2 });
   const ev = before.result.events;
   console.log("swaps", JSON.stringify(ev.code.swaps.map((s) => [s.block, s.kind, s.old_code_hash.slice(0, 12), s.new_code_hash.slice(0, 12)])));
   assert.deepEqual(ev.code.swaps.map((s) => [s.block, s.kind]), [[745004, "code_swap_spec_unobserved"]]);
-  assert.equal(ev.code.storage_layout, "known_release");
+  assert.equal(ev.code.storage_layout, "verified_by_execution");
   assert.equal(before.events.metadata[0].known_release_code, true);
+  assert.equal(before.events.metadata[0].runtime.metadata_source, "local_execution");
+  assert.equal(before.events.metadata[0].runtime.metadata_hash, KNOWN_METADATA["flop-testnet/1014042"]);
   assert.equal(ev.code.swaps[0].old_code_hash, KNOWN_CODE_HASHES["flop-testnet/1014042"]);
   assert.equal(ev.code.swaps[0].new_code_hash, KNOWN_CODE_HASHES["flop-testnet/1014047"]);
   assert.ok(JSON.stringify(before.events.code).length < 8000, "the multi-megabyte :code value is not in the citation");

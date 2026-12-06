@@ -13,6 +13,7 @@ import { orderedTrie } from "../../src/ordered-trie.mjs";
 import { encodeClaimRemark, encodeRemarkCall } from "../../src/claim-remark.mjs";
 import { buildTrie } from "./synthetic-trie.mjs";
 import { CODE_KEY } from "../../src/events-proof.mjs";
+import { runtimeInfo } from "./synthetic-vouchers.mjs";
 import { ALICE, ALICE_ID, BOB, BOB_ID, INSTR, SYN_GENESIS, PALLET } from "./synthetic-vouchers.mjs";
 
 export { ALICE, ALICE_ID, BOB, BOB_ID, SYN_GENESIS };
@@ -43,7 +44,8 @@ export const pledgePayload = (o = {}) => encodeClaimRemark({ action: "pledge", g
 /**
  * spec: { heights: [..], balance: {height: units}, hold: {height: units}, specVersion: {height: n},
  *         time: {height: ms}, body: {height: [Buffer,...]}, layout: 0|1, genesis,
- *         code: {height: label} (carries forward; default "code-spec-1014042"),
+ *         code: {height: label} (carries forward; default "code-spec-<specVersion at that height>",
+ *               a synthetic wasm runtime running that spec), codeOpts: {label: syntheticCode opts},
  *         envUpdated: {height: true}, wideAccount: {height: true}, noCode: {height: true} }
  */
 export function makeChain(spec = {}) {
@@ -65,9 +67,11 @@ export function makeChain(spec = {}) {
     entries.push([keys.account(INSTR.agent, BOB_ID), encode.assetAccount({ balance: 5n * E })]);
     if (spec.hold?.[n]) entries.push([keys.onHold(INSTR.agent, ALICE_ID), encode.u128(spec.hold[n])]);
     const latest = (m, dflt) => { const ks = Object.keys(m ?? {}).map(Number).filter((k) => k <= n).sort((a, b) => a - b); return ks.length ? m[ks[ks.length - 1]] : dflt; };
+    let runtime = null;
     if (!spec.noCode?.[n]) {
-      const label = latest(spec.code, "code-spec-1014042");
-      entries.push([CODE_KEY, Buffer.from(`synthetic runtime code :: ${label} :: `.padEnd(64, "x"))]);
+      const label = latest(spec.code, null) ?? `code-spec-${spec.specVersion?.[n] ?? 1014042}`;
+      runtime = runtimeInfo(label, spec.codeOpts?.[label]);
+      entries.push([CODE_KEY, runtime.blob]);
     }
     if (spec.wideAccount?.[n]) {
       const i = entries.findIndex(([k]) => k === keys.account(INSTR.agent, ALICE_ID));
@@ -78,7 +82,7 @@ export function makeChain(spec = {}) {
     const t = orderedTrie(body, layout);
     const block = { number: n, parent_hash: parent, state_root: st.root, extrinsics_root: t.root, digest_logs: [...(spec.envUpdated?.[n] ? ["0x08"] : [])] };
     const hash = headerHash(block);
-    blocks.set(n, { block, hash, nodes: st.nodes, body, trie: t, specVersion: spec.specVersion?.[n] ?? 1014042 });
+    blocks.set(n, { block, hash, nodes: st.nodes, body, trie: t, specVersion: spec.specVersion?.[n] ?? 1014042, runtime, entries });
     parent = hash;
   }
   const byHash = new Map([...blocks.values()].map((b) => [b.hash, b]));
@@ -89,7 +93,10 @@ const rpcHeader = (b) => ({ parentHash: b.parent_hash, number: "0x" + b.number.t
 
 /**
  * Fake node over a chain. ctl (mutable): url, finalizedHeight, canonical {height: hash}, genesis,
- * down (HTTP 429), calls (counter), noState (heights whose state is "discarded").
+ * down (HTTP 429), calls (counter), noState (heights whose state is "discarded"),
+ * metadata / runtimeVersion (override the node's state_getMetadata / state_getRuntimeVersion
+ * answers: a value, or a function of the block), syncSpec (sync_state_genSyncSpec answer),
+ * noCodeBlob (state_getStorage(:code) answers null).
  */
 export function chainRpc(chain, ctl = {}) {
   const url = ctl.url ?? "https://rpc-a.synthetic.example";
@@ -117,7 +124,24 @@ export function chainRpc(chain, ctl = {}) {
         if (ctl.prunedCode?.includes(b.block.number) && (params[0] ?? []).includes(CODE_KEY)) return fail("State already discarded for block");
         return ok({ at: params[1], proof: b.nodes });
       }
-      case "state_getRuntimeVersion": return ok({ specName: "synthetic", specVersion: chain.byHash.get(params?.[0])?.specVersion ?? 1, stateVersion: 1 });
+      case "state_getStorage": {
+        const b = chain.byHash.get(params?.[1]);
+        if (!b || ctl.noState?.includes(b.block.number)) return fail("State already discarded");
+        if (params?.[0] === CODE_KEY && ctl.noCodeBlob) return ok(null);
+        const e = b.entries.find(([k]) => k === params?.[0]);
+        return ok(e ? toHex(e[1]) : null);
+      }
+      case "state_getMetadata": {
+        const b = chain.byHash.get(params?.[0]);
+        const o = typeof ctl.metadata === "function" ? ctl.metadata(b) : ctl.metadata;
+        return ok(o ?? (b?.runtime ? toHex(b.runtime.metadata) : null));
+      }
+      case "state_getRuntimeVersion": {
+        const b = chain.byHash.get(params?.[0]);
+        const o = typeof ctl.runtimeVersion === "function" ? ctl.runtimeVersion(b) : ctl.runtimeVersion;
+        return ok(o ?? b?.runtime?.version ?? null);
+      }
+      case "sync_state_genSyncSpec": return ctl.syncSpec ? ok(ctl.syncSpec) : fail();
       case "state_getKeysPaged": return ok(LEGS.map((l) => keys.instrument(INSTR[l])));
       default: return fail();
     }

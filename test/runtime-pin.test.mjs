@@ -111,12 +111,15 @@ test("LastRuntimeUpgrade missing at a block, or proven absent at its parent: fla
   assert.ok(b.c.result.events.missing.some((x) => x.block === 103 && /no System::LastRuntimeUpgrade at the parent/.test(x.reason)), JSON.stringify(b.c.result.events.missing));
 });
 
-test("node runtime version disagreeing with LastRuntimeUpgrade away from a set_code block: flagged", async () => {
-  const { c, node } = await cite({ from: 100, to: 105 }, { from: 100, to: 105 }, { runtimeVersion: 1014099 });
+test("node runtime version disagreeing with LastRuntimeUpgrade away from a set_code block: flagged; at a state whose code is executed it refuses (0.13.0)", async () => {
+  // The node lies at 102 and 103 only (not at a snapshot or pin state): those blocks are flagged.
+  const { c, node } = await cite({ from: 100, to: 105 }, { from: 100, to: 105 }, { runtimeVersion: (n) => (n === 102 || n === 103 ? 1014099 : undefined) });
   assert.equal(c.result.events.verdict, "incomplete_proof");
-  assert.ok(c.result.events.missing.every((x) => /the node reports runtime flop-testnet\/1014099/.test(x.reason)), JSON.stringify(c.result.events.missing));
+  assert.ok(c.result.events.missing.length > 0 && c.result.events.missing.every((x) => /the node reports runtime flop-testnet\/1014099/.test(x.reason)), JSON.stringify(c.result.events.missing));
   const v = await verifyWindow(c, { rpcs: [node.rpc] });
   assert.equal(v.verdict, "valid");
+  // Everywhere: its runtime version contradicts the executed Core_version at the pinned state -> refuse.
+  await assert.rejects(cite({ from: 100, to: 105 }, { from: 100, to: 105 }, { runtimeVersion: 1014099 }), /disagrees with the executed runtime/);
 });
 
 test("offline verify applies the proven cross-check (LastRuntimeUpgrade + digest) and says the node comparison was not asked", async () => {
@@ -130,7 +133,7 @@ test("offline verify applies the proven cross-check (LastRuntimeUpgrade + digest
 
 test("recorded node runtime versions: offline verify replays the cross-check; a node that contradicts them online is invalid", async () => {
   const { syntheticMetadata } = await import("./helpers/synthetic-metadata.mjs");
-  const { c, ch } = await cite({ from: 100, to: 105 }, { from: 100, to: 105 }, { runtimeVersion: 1014099 });
+  const { c, ch } = await cite({ from: 100, to: 105 }, { from: 100, to: 105 }, { runtimeVersion: (n) => (n === 102 || n === 103 ? 1014099 : undefined) });
   assert.equal(c.result.events.verdict, "incomplete_proof");
   assert.ok(c.events.node_runtime_versions.length > 0);
   const off = await verifyWindow(c, { offline: true, metadata: [syntheticMetadata()] });
@@ -139,7 +142,7 @@ test("recorded node runtime versions: offline verify replays the cross-check; a 
   const liar = windowRpc(ch, { url: "https://contra.synthetic.example", runtimeVersion: 1014050 });
   const on = await verifyWindow(c, { rpcs: [liar.rpc], metadata: [syntheticMetadata()] });
   assert.equal(on.verdict, "invalid");
-  assert.match(on.checks.find((x) => !x.ok).detail, /not the pinned|the citation recorded/);
+  assert.match(on.checks.find((x) => !x.ok).detail, /not the pinned|the citation recorded|disagree|runtime version/);
   const bad = JSON.parse(JSON.stringify(c)); bad.events.node_runtime_versions.push({ ...bad.events.node_runtime_versions[0] });
   const vb = await verifyWindow(bad, { offline: true, metadata: [syntheticMetadata()] });
   assert.equal(vb.verdict, "invalid");

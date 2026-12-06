@@ -71,6 +71,12 @@ import {
   citeCodePin, verifyCodePin, storageLayout, headerSignalsRuntimeEnvironmentUpdate, executingCodePin,
 } from "./events-proof.mjs";
 import { parseMetadata, metadataHash } from "./scale-metadata.mjs";
+import { pinRuntime, checkRuntimeRecord, runtimeRecordShapeError } from "./executed-runtime.mjs";
+import { RuntimeError, clearRuntimeCache, cachedRuntimeByMetadata } from "./runtime-exec.mjs";
+import { assertChainSpec, chainSpecFor } from "./chain-spec.mjs";
+
+/** RuntimeError codes that make a cite refuse outright (a node or the layout contradicts the proven code), not just leave blocks undecoded. */
+const REFUSE_CODES = new Set(["node_disagrees", "layout_changed", "code_hash_mismatch"]);
 
 export const WINDOW_SCHEMA = "flop-voucher-tracker/window-proof@1";
 /** Window proofs that carry per-block System::Events proofs (0.11.0). @1 citations still verify unchanged. */
@@ -262,7 +268,8 @@ export function foldWindow({ snapshots, headers, extrinsics = [], events = null 
   const codeResult = withCode.length ? {
     proven: true,
     executing_hashes: [...new Set(snaps.map((x) => x.executing_hash))].sort(),
-    storage_layout: snaps.every((x) => x.storage_layout === "known_release") ? "known_release" : "unverified",
+    storage_layout: snaps.every((x) => x.storage_layout === "verified_by_execution") ? "verified_by_execution"
+      : snaps.every((x) => x.storage_layout === "known_release") ? "known_release" : "unverified",
     swaps: codeSwaps,
     snapshots: snaps.map((x) => ({ number: x.number, hash: x.hash, executing_hash: x.executing_hash, set_code_block: !!x.set_code_block, storage_layout: x.storage_layout })),
   } : null;
@@ -326,7 +333,7 @@ export function foldWindow({ snapshots, headers, extrinsics = [], events = null 
   if (!signed.complete) open.push(reset ? "remarks: the account nonce went down (reaped and recreated), so signed extrinsics in the window cannot be counted" : `remarks: ${delta - exs.length} signed extrinsic(s) from the account in the window are not in the proof; any of them could be a FLOPCLAIM remark`);
   if (codeResult) {
     for (const w of codeResult.swaps) open.push(`code: silent code swap between #${w.between[0]} and #${w.between[1]} (${w.old_code_hash.slice(0, 12)}.. -> ${w.new_code_hash.slice(0, 12)}..)${w.spec ? `, spec ${w.spec} unchanged` : ""}`);
-    if (codeResult.storage_layout !== "known_release") open.push("code: the runtime code at a proven state is not a release the tracker's storage decoders were checked against; Assets / Ledger / System::Account layouts are not verified");
+    if (codeResult.storage_layout === "unverified") open.push("code: the runtime code at a proven state is not a release the tracker's storage decoders were checked against; Assets / Ledger / System::Account layouts are not verified");
   }
   open.push("intra-block: a credit created and settled inside one block's execution never appears in a state root (needs per-block System::Events proofs; not in 0.10.0)");
   open.push("finality: taken from the RPC node(s), not a checked AlephBFT justification");
@@ -372,15 +379,17 @@ function finishEvents({ A, B, snaps, every, linked, findings, signed, delta, exs
   if (ev.ledger_hold_events_unattributed > 0) open.push(`events: ${ev.ledger_hold_events_unattributed} Ledger hold event(s) (Reserved/Increased/Exited) are keyed by hold id only; they count for this account only through Holder events naming it`);
   if (code) {
     for (const w of code.swaps) open.push(`code: silent code swap between #${w.between[0]} and #${w.between[1]} (${w.old_code_hash.slice(0, 12)}.. -> ${w.new_code_hash.slice(0, 12)}..)${w.spec ? `, spec ${w.spec} unchanged` : ""}`);
-    if (code.storage_layout !== "known_release") open.push("code: the runtime code at a proven state is not a release the tracker's storage decoders were checked against; Assets / Ledger / System::Account layouts are not verified");
+    if (code.storage_layout === "unverified") open.push("code: the runtime code at a proven state is not a release the tracker's storage decoders were checked against; Assets / Ledger / System::Account layouts are not verified");
   }
   open.push("events: what the runtime emits; a storage write with no event is caught only by the balance reconciliation at the window ends");
   if (ev.code) {
     for (const w of ev.code.swaps.filter((x) => x.kind === "silent_code_swap" || x.kind === "undeclared_code_change" || x.kind === "code_swap_spec_unobserved")) {
       open.push(`code: ${w.kind.replace(/_/g, " ")} at #${w.block} (${w.old_code_hash.slice(0, 12)}.. -> ${w.new_code_hash.slice(0, 12)}..)${w.kind === "silent_code_swap" ? `, spec ${w.spec_at_block} unchanged` : ""}; blocks from #${w.first_block_on_new_code ?? "after the window"} on are decoded with the metadata of the new code`);
     }
-    if (ev.code.storage_layout !== "known_release") open.push("code: the runtime code in this window is not a release the tracker's storage decoders were checked against; Assets / Ledger / System::Account layouts are not verified (the balance reconciliation still has to hold)");
-    open.push(`code: decoded with node-supplied runtime metadata pinned by blake2_256 to the proven :code hash (mode ${ev.code.mode}${ev.code.mode === "digest" ? ": :code is read at the window start and at every RuntimeEnvironmentUpdated block, so a :code write with no digest item is not covered; use every_block" : ""}); the wasm is not executed here, so metadata-from-code is the node's word, cross-checked on other nodes`);
+    if (ev.code.storage_layout === "unverified") open.push("code: the runtime code in this window is not a release the tracker's storage decoders were checked against; Assets / Ledger / System::Account layouts are not verified (the balance reconciliation still has to hold)");
+    const digestNote = ev.code.mode === "digest" ? ": :code is read at the window start and at every RuntimeEnvironmentUpdated block, so a :code write with no digest item is not covered; use every_block" : "";
+    if (ev.code.storage_layout === "verified_by_execution") open.push(`code: decoded with the metadata each runtime returns from its own Metadata_metadata, executed here from the :code blob whose blake2_256 is the proven hash (mode ${ev.code.mode}${digestNote}); node metadata is only a cross-check. Assumed: the local wasm executor computes what a Substrate node does, and the chain spec has no codeSubstitutes`);
+    else open.push(`code: decoded with node-supplied runtime metadata pinned by blake2_256 to the proven :code hash (mode ${ev.code.mode}${digestNote}); the wasm is not executed (citation predates 0.13.0), so metadata-from-code is the node's word, cross-checked on other nodes`);
   } else {
     open.push("events: decoded with node-supplied runtime metadata pinned by blake2_256 to the proven spec version; the runtime code itself is not proven (citation predates 0.12.0)");
   }
@@ -541,7 +550,7 @@ export async function citeWindow(address, {
     });
   }
 
-  const codeCite = await pinCodesForSnapshots({ rpc, snapshots, headers, retries });
+  const codeCite = await pinCodesForSnapshots({ rpc, others, snapshots, headers, retries });
 
   // Signed extrinsics from the account.
   const window = new Set(headers.map((h) => h.hash));
@@ -583,8 +592,12 @@ export async function citeWindow(address, {
   const result = foldWindow({ snapshots, headers: allHeaders, extrinsics: exFold, events: evFold }); // throws on contradictions
 
   // Genesis and runtime label; cross-check the ends (and unlinked extrinsic blocks) on other nodes.
-  const [genesis, rv] = await rpc.batch([["chain_getBlockHash", [0]], ["state_getRuntimeVersion", [bHash]]]);
+  const genesis = await rpc.call("chain_getBlockHash", [0]);
   const g = String(genesis).toLowerCase();
+  const chainSpec = await assertChainSpec(g, { rpc }); // 0.13.0: refuses a chain spec with codeSubstitutes
+  // 0.13.0: the label is the executed Core_version of the code that wrote the newest snapshot's state.
+  const lastSnap = [...snapshots].sort((a, b) => a.number - b.number).pop();
+  const rv = codeCite.runtimes.find((r) => r.code_hash === lastSnap.executing_hash);
   const toCheck = doLink ? [headers[headers.length - 1], ...extraHeaders] : [...anchorHeaders, ...extraHeaders];
   const sources = [{ rpc: rpc.rpcUrl ?? null, role: "primary", verdict: "valid" }];
   for (const other of others) {
@@ -600,7 +613,8 @@ export async function citeWindow(address, {
   return {
     schema: events ? WINDOW_EVENTS_SCHEMA : WINDOW_SCHEMA,
     claim: `Window proof for ${addr}: blocks #${result.from.number}..#${result.to.number} (${result.coverage}, ${result.proven_blocks} proven state roots${result.linked ? ", headers linked" : ""}${result.events ? `, System::Events at ${result.events.blocks_proven} of ${result.events.blocks_in_window} blocks: ${result.events.verdict}` : ""}); gap ${result.gap}.`,
-    chain: { genesis_hash: g, spec_name: rv?.specName ?? null, spec_version: rv?.specVersion ?? null, state_version: rv?.stateVersion ?? null },
+    chain: { genesis_hash: g, spec_name: rv?.spec_name ?? null, spec_version: rv?.spec_version ?? null, transaction_version: rv?.transaction_version ?? null },
+    chain_spec: chainSpec,
     finality: { ...FINALITY },
     account: { address: addr, account_id: accountId },
     window: { requested: { from: fromRef, to: toRef === finHash ? "finalized" : toRef, every_block: !!everyBlock, link: doLink, ...(events ? { events: true, code_mode: codeMode } : {}) } },
@@ -619,10 +633,11 @@ export async function citeWindow(address, {
 
 /* -------------------------------- events --------------------------------- */
 const MD_CACHE = new Map(); // metadata hash -> parsed metadata (a few entries; metadata is about 0.5 MB)
-/** Forgets parsed metadata (content-addressed by blake2_256, so the cache never changes an answer; tests use this). */
-export function clearMetadataCache() { MD_CACHE.clear(); AT_CACHE.clear(); CODE_CACHE.clear(); }
+/** Forgets parsed metadata and executed runtimes (content-addressed by blake2_256, so the caches never change an answer; tests use this). */
+export function clearMetadataCache() { MD_CACHE.clear(); AT_CACHE.clear(); CODE_CACHE.clear(); clearRuntimeCache(); }
 /** Parsed metadata already loaded in this process, by its blake2_256 (or null). */
-export const cachedMetadata = (hash) => MD_CACHE.get(hash) ?? null;
+/** Parsed metadata by blake2_256: node-fetched (legacy) or executed from :code (0.13.0). */
+export const cachedMetadata = (hash) => MD_CACHE.get(hash) ?? cachedRuntimeByMetadata(hash)?.md ?? null;
 function cacheMetadata(md) {
   MD_CACHE.set(md.hash, md);
   while (MD_CACHE.size > 4) MD_CACHE.delete(MD_CACHE.keys().next().value);
@@ -749,6 +764,21 @@ async function citeEvents({ rpc, others, headers, A, retries, batch, accountId, 
     const k = `${r.runtime.spec_name}/${r.runtime.spec_version}`;
     const parent = byNum.get(r.number - 1);
     if (!parent) continue;
+    if (codeOn) {
+      // 0.13.0: execute the proven :code (fetched at the parent state, hash-checked) and decode with
+      // ITS Metadata_metadata; every node's state_getMetadata is a cross-check (a mismatch refuses).
+      try {
+        const { rt, record } = await withRetries(() => pinRuntime({ rpc, others, at: parent.hash, codeHash: ch, uses: "events" }), retries);
+        const ek = `${rt.version.spec_name}/${rt.version.spec_version}`;
+        if (ek !== k) { failed.push({ block: r.number, reason: `the runtime at :code ${ch.slice(0, 12)}.. reports ${ek} from its own Core_version, but System::LastRuntimeUpgrade says ${k}` }); continue; }
+        pins.push({ code_hash: ch, spec_name: r.runtime.spec_name, spec_version: r.runtime.spec_version, hash: rt.metadata_hash, at: parent.hash, known_release_pin: KNOWN_METADATA[k] === rt.metadata_hash, known_release_code: KNOWN_CODE_HASHES[k] === ch, runtime: record });
+        mdByKey.set(ch, rt.md);
+      } catch (e) {
+        if (e instanceof RuntimeError && REFUSE_CODES.has(e.code)) throw e;
+        failed.push({ block: r.number, reason: `metadata for :code ${ch.slice(0, 12)}.. (${k}): ${e.code ? `${e.code}: ` : ""}${String(e?.message ?? e).slice(0, 160)}` });
+      }
+      continue;
+    }
     try {
       const m = await withRetries(() => fetchMetadataAt(rpc, parent.hash), retries);
       if (`${m.spec_name}/${m.spec_version}` !== k) { failed.push({ block: r.number, reason: `the node's runtime at #${parent.number} is ${m.spec_name}/${m.spec_version}, not ${k}` }); continue; }
@@ -802,7 +832,7 @@ function attachSnapshotCode(s, pin) {
 }
 
 /** Proves :code at each snapshot; on a set_code snapshot also at the parent. Throws if a read fails. */
-async function pinCodesForSnapshots({ rpc, snapshots, headers, retries }) {
+async function pinCodesForSnapshots({ rpc, others = [], snapshots, headers, retries }) {
   const byHash = new Map(headers.map((h) => [h.hash, h]));
   const proofs = [];
   for (const s of snapshots) {
@@ -837,10 +867,21 @@ async function pinCodesForSnapshots({ rpc, snapshots, headers, retries }) {
       rec = { block_hash: h.hash, proof: r.proof, hash: pin.hash, executing_hash: pin.executing_hash };
     }
     attachSnapshotCode(s, pin);
+    s._code_state = pin.set_code_block ? pin.parent.block_hash : h.hash;
     proofs.push(rec);
   }
   proofs.sort((a, b) => (a.block_hash < b.block_hash ? -1 : 1));
-  return { proofs };
+  // 0.13.0: execute each executing :code once; its own metadata must match the decoders
+  // (Assets / Ledger / Holder / System::Account / LastRuntimeUpgrade, extrinsic format).
+  const runtimes = [];
+  for (const s of snapshots) {
+    if (runtimes.some((r) => r.code_hash === s.executing_hash)) continue;
+    const { record } = await pinRuntime({ rpc, others, at: s._code_state, codeHash: s.executing_hash, uses: "window" });
+    runtimes.push(record);
+  }
+  for (const s of snapshots) { s.storage_layout = "verified_by_execution"; delete s._code_state; }
+  runtimes.sort((a, b) => (a.code_hash < b.code_hash ? -1 : 1));
+  return { proofs, runtimes };
 }
 
 async function readCodeAt(rpc, h, retries) {
@@ -894,9 +935,16 @@ function shapeError(c) {
  * resolve each pinned metadata (from the node at the pinned block, or from
  * `metadata` when offline; the blake2_256 must match the pin) and re-decode.
  *
- * verdict: "valid" | "invalid" (terminal) | "proof_valid_finality_unchecked" | "not_finalized_on_node" | "metadata_unavailable" (retry).
+ * 0.13.0: every citation needs a checked chain spec with no codeSubstitutes;
+ * 0.13 citations carry executed-runtime records (code.runtimes, events pins'
+ * `runtime`), re-executed here from the :code blob (online from the node, offline
+ * from `code` blobs; offline without them a snapshot record is "not re-executed"
+ * and an events pin falls back to supplied metadata hashing to the pin).
+ *
+ * verdict: "valid" | "invalid" (terminal) | "proof_valid_finality_unchecked" | "not_finalized_on_node" | "metadata_unavailable" |
+ *          "runtime_unavailable" | "chain_spec_unavailable" (retry).
  */
-export async function verifyWindow(c, { rpcs = [], offline = false, requireSources = 1, metadata = [] } = {}) {
+export async function verifyWindow(c, { rpcs = [], offline = false, requireSources = 1, metadata = [], code: codeBlobs = [] } = {}) {
   const checks = [];
   const extra = {};
   const check = (name, ok, detail = null) => { checks.push({ name, ok: !!ok, ...(detail ? { detail } : {}) }); return !!ok; };
@@ -915,6 +963,15 @@ export async function verifyWindow(c, { rpcs = [], offline = false, requireSourc
   if (!check("shape", !shape, shape)) return done("invalid");
   const genesis = c.chain.genesis_hash;
   const accountId = String(c.account.account_id).toLowerCase();
+  const execNode = offline ? null : rpcs.find(Boolean) ?? null;
+  let runtimeUnavailable = null;
+
+  // 0. Chain spec (0.13.0): a checked spec for this genesis with no codeSubstitutes.
+  const spec = chainSpecFor(genesis);
+  // A missing spec is a retry, but only after every other check: an invalid citation stays invalid.
+  const specMissing = !spec;
+  if (!spec) check("chain_spec", false, `no checked chain spec for genesis ${genesis}; pass the raw chain spec (--chain-spec)`);
+  else if (!check("chain_spec", !spec.code_substitutes?.length, spec.code_substitutes?.length ? `codeSubstitutes at block(s) ${spec.code_substitutes.join(", ")}` : `no codeSubstitutes (${spec.source})`)) return done("invalid");
 
   // 1. Headers.
   const headers = [];
@@ -970,6 +1027,27 @@ export async function verifyWindow(c, { rpcs = [], offline = false, requireSourc
     }
     if (!check("code: coverage", snapshots.every((x) => x.executing_hash), "every snapshot must have a proven executing :code hash")) return done("invalid");
     check("code: storage proofs", true, `${snapshots.length} snapshot(s): executing :code hash proven against each state_root`);
+    if (cd.runtimes !== undefined) {
+      // 0.13.0: one executed-runtime record per executing :code; re-executed here (online, or offline with --code).
+      const execHashes = [...new Set(snapshots.map((x) => x.executing_hash))].sort();
+      const rts = Array.isArray(cd.runtimes) ? cd.runtimes : null;
+      const got = rts ? [...new Set(rts.map((r) => r?.code_hash))].sort() : [];
+      const ok = rts && rts.length === execHashes.length && got.length === rts.length && got.every((h, i) => h === execHashes[i]) && rts.every((r) => !runtimeRecordShapeError(r) && r.schema === "window");
+      if (!check("code: runtimes", ok, ok ? null : "code.runtimes must hold exactly one executed-runtime record (schema window) per executing :code hash (any order)")) return done("invalid");
+      for (const r of rts) {
+        const s0 = snapshots.find((x) => x.executing_hash === r.code_hash);
+        const p0 = cd.proofs.find((x) => x.block_hash === s0.hash);
+        const at = p0?.parent ? p0.parent.block_hash : s0.hash;
+        const rr = await checkRuntimeRecord(r, { rpcs: execNode ? [execNode] : [], at, blobs: codeBlobs, uses: "window", offline: !execNode });
+        if (!check(`code: runtime ${r.code_hash.slice(0, 12)}..`, rr.status !== "mismatch", rr.detail)) return done("invalid");
+        if (rr.status === "unavailable") runtimeUnavailable = rr.detail;
+      }
+      const last = [...snapshots].sort((a, b) => a.number - b.number).pop();
+      const lr = rts.find((r) => r.code_hash === last.executing_hash);
+      const labelOk = c.chain.spec_name === lr.spec_name && c.chain.spec_version === lr.spec_version && (c.chain.transaction_version ?? null) === (lr.transaction_version ?? null);
+      if (!check("code: chain label", labelOk, `chain says ${c.chain.spec_name}/${c.chain.spec_version}, the newest snapshot's executing runtime ${lr.spec_name}/${lr.spec_version}`)) return done("invalid");
+      for (const s of snapshots) s.storage_layout = "verified_by_execution";
+    }
   }
 
   // 2b. Events (window-proof@2): one System::Events proof per block, metadata pinned per spec version.
@@ -1072,6 +1150,21 @@ export async function verifyWindow(c, { rpcs = [], offline = false, requireSourc
       const mk = hasCode ? pin.code_hash : k;
       const label = hasCode ? `${k} :code ${pin.code_hash.slice(0, 12)}..` : k;
       const known = KNOWN_METADATA[k] === pin.hash;
+      if (pin.runtime !== undefined) {
+        // 0.13.0: the pin is the runtime's own Metadata_metadata; re-execute it from the :code.
+        const rec = pin.runtime;
+        const recOk = !runtimeRecordShapeError(rec) && rec.schema === "events" && rec.code_hash === pin.code_hash && rec.metadata_hash === pin.hash && rec.spec_name === pin.spec_name && rec.spec_version === pin.spec_version;
+        if (!check(`metadata ${label}: record`, recOk, recOk ? null : "the pin's runtime record does not match the pin")) return done("invalid");
+        const rr = await checkRuntimeRecord(rec, { rpcs: node ? [node] : [], at: pin.at, blobs: codeBlobs, uses: "events", offline: !node });
+        if (rr.status === "mismatch") { check(`metadata ${label}`, false, rr.detail); return done("invalid"); }
+        if (rr.status === "unavailable") { check(`metadata ${label}`, false, `could not re-execute :code from ${hostOf(node.rpcUrl)}: ${rr.detail.slice(0, 160)}`); return done("metadata_unavailable"); }
+        if (rr.status === "ok") { check(`metadata ${label}`, true, `${rr.detail}${known ? " (also the release pin)" : ""}`); mdBySpec.set(mk, rr.rt.md); continue; }
+        const m = given.find((x) => x.hash === pin.hash) ?? MD_CACHE.get(pin.hash) ?? null;
+        if (!m) { check(`metadata ${label}`, false, `offline: pass the :code blob (--code) to re-execute, or metadata hashing to ${pin.hash}`); return done("metadata_unavailable"); }
+        check(`metadata ${label}`, true, `metadata supplied hashes to the pin; not re-executed (offline without --code)${known ? " (matches the release pin)" : ""}`);
+        mdBySpec.set(mk, m);
+        continue;
+      }
       if (node) {
         let m;
         try { m = await fetchMetadataAt(node, pin.at); }
@@ -1122,6 +1215,7 @@ export async function verifyWindow(c, { rpcs = [], offline = false, requireSourc
   // 5. Online.
   const nodes = [...new Map(rpcs.filter(Boolean).map((r) => [hostOf(r.rpcUrl), r])).values()];
   if (offline || nodes.length === 0) {
+    if (specMissing) return done("chain_spec_unavailable");
     check("finality", false, offline ? "skipped (offline)" : "skipped (no RPC)");
     return done("proof_valid_finality_unchecked", { finality_sources: { required: requireSources, confirmed: 0, nodes: [] } });
   }
@@ -1141,6 +1235,8 @@ export async function verifyWindow(c, { rpcs = [], offline = false, requireSourc
   const confirmed = results.filter((r) => r.verdict === "valid").length;
   const src = { required: requireSources, confirmed, nodes: results };
   if (bad) { check("finality", false, `${bad.host} contradicts a cited block: ${bad.detail}`); return done("invalid", { finality_sources: src }); }
+  if (specMissing) return done("chain_spec_unavailable", { finality_sources: src });
+  if (confirmed >= Math.max(1, requireSources) && runtimeUnavailable) { check("runtime", false, `the verifying node could not serve an executing :code to re-execute (${runtimeUnavailable.slice(0, 160)}); retry, or pass --code`); return done("runtime_unavailable", { finality_sources: src }); }
   if (confirmed >= Math.max(1, requireSources)) { check("finality", true, `${confirmed} distinct node(s) confirm ${result.linked ? "the newest block (its linked ancestors follow)" : "every cited block"} as canonical and finalized`); return done("valid", { finality_sources: src }); }
   check("finality", false, `${confirmed} of ${Math.max(1, requireSources)} required node(s) confirm`);
   return done(results.some((r) => r.verdict === "not_finalized_on_node") ? "not_finalized_on_node" : "proof_valid_finality_unchecked", { finality_sources: src });

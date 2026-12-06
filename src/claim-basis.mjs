@@ -44,8 +44,10 @@ import { toHex } from "./hashing.mjs";
 import { decodeSs58 } from "./ss58.mjs";
 import {
   createRpc, citeVouchers, verifyCitation, checkBlockOnNode, finalizedBlock, blockFromRpcHeader, headerHash,
-  FINALITY, VOUCHER_CITATION_SCHEMA, DEFAULT_RPC_URL,
+  FINALITY, VOUCHER_CITATION_SCHEMA, DEFAULT_RPC_URL, pinCodeAt, codeStateOf, verifyCodeObject,
 } from "./chain-proof.mjs";
+import { pinRuntime, checkRuntimeRecord } from "./executed-runtime.mjs";
+import { chainSpecFor } from "./chain-spec.mjs";
 import { formatVouchers, LEGS } from "./voucher-proof.mjs";
 import { bodyBuffers, findExtrinsicsLayout, verifyExtrinsicInclusion } from "./ordered-trie.mjs";
 import { readClaimExtrinsic, orderRemarks, lienOrder, bindingAt, MAX_REMARKS } from "./claim-remark.mjs";
@@ -136,7 +138,8 @@ export function foldBasis(samples) {
   const code = withCode.length ? {
     proven: true,
     executing_hashes: [...new Set(list.map((s) => s.executing_hash))].sort(),
-    storage_layout: list.every((s) => s.storage_layout === "known_release") ? "known_release" : "unverified",
+    storage_layout: list.every((s) => s.storage_layout === "verified_by_execution") ? "verified_by_execution"
+      : list.every((s) => s.storage_layout === "known_release") ? "known_release" : "unverified",
     swaps: codeSwaps,
   } : null;
 
@@ -281,9 +284,16 @@ export async function citeClaimBasis(address, {
       if (!read.ok) throw new Error(read.error);
       if (read.signer !== accountId) throw new Error("the extrinsic was signed by a different account");
       if (read.remark.genesis !== genesis) throw new Error("the remark names a different chain");
+      // 0.13.0: the extrinsic format readClaimExtrinsic assumes (v4, MultiAddress::Id,
+      // MultiSignature, System::remark = 0 / remark_with_event = 7) is checked against
+      // the metadata of the runtime that executed this block, run from its proven :code.
+      const code = await pinCodeAt(rpc, { hash, ...block });
+      const { record } = await pinRuntime({ rpc, at: codeStateOf(code, hash), codeHash: code.executing_hash, uses: "remark" });
+      code.runtime = record;
+      code.storage_layout = "verified_by_execution";
       proven.push({
         block: { hash, ...block }, index: h.index, extrinsic: exHex[h.index], proof: layout.trie.path(h.index),
-        call: read.call, payload: read.payload, remark: read.remark,
+        call: read.call, payload: read.payload, remark: read.remark, code,
       });
     } catch (e) { rejected.push({ hint: `${h.block}:${h.index}`, reason: String(e.message ?? e).slice(0, 240) }); }
   }
@@ -350,9 +360,11 @@ function shapeError(c) {
  *   "invalid"                        any check failed, or a node contradicts a cited block (terminal; a later answer cannot flip it)
  *   "proof_valid_finality_unchecked" offline checks pass, not enough nodes answered: offline, RPC error, or fewer sources than required (retry)
  *   "not_finalized_on_node"          offline checks pass; no node has finalized every block yet (retry)
+ *   "chain_spec_unavailable"         no checked chain spec for the genesis (retry with --chain-spec)
+ *   "runtime_unavailable"            (0.13 citations) the node could not serve an executing :code to re-execute (retry, or --code)
  * About the cited blocks only; says nothing about the state now.
  */
-export async function verifyClaimBasis(c, { rpcs = [], offline = false, requireSources = 1 } = {}) {
+export async function verifyClaimBasis(c, { rpcs = [], offline = false, requireSources = 1, code: codeBlobs = [] } = {}) {
   const checks = [];
   const extra = {};
   const check = (name, ok, detail = null) => { checks.push({ name, ok: !!ok, ...(detail ? { detail } : {}) }); return !!ok; };
@@ -371,6 +383,16 @@ export async function verifyClaimBasis(c, { rpcs = [], offline = false, requireS
   if (!check("shape", !shape, shape)) return done("invalid");
   const genesis = c.chain.genesis_hash;
   const accountId = String(c.account.account_id).toLowerCase();
+  const nodes = [...new Map(rpcs.filter(Boolean).map((r) => [hostOf(r.rpcUrl), r])).values()];
+  const execNodes = offline ? [] : nodes.slice(0, 1);
+
+  // 0. Chain spec (0.13.0): no codeSubstitutes for this genesis.
+  const spec = chainSpecFor(genesis);
+  // A missing spec is a retry, but only after every other check: an invalid citation stays invalid.
+  const specMissing = !spec;
+  if (!spec) check("chain_spec", false, `no checked chain spec for genesis ${genesis}; pass the raw chain spec (--chain-spec)`);
+  else if (!check("chain_spec", !spec.code_substitutes?.length, spec.code_substitutes?.length ? `codeSubstitutes at block(s) ${spec.code_substitutes.join(", ")}` : `no codeSubstitutes (${spec.source})`)) return done("invalid");
+  let runtimeUnavailable = null;
 
   // 1. Each sample is a valid, finalized-schema voucher citation for this account and chain.
   const sampleBlocks = [];
@@ -378,8 +400,15 @@ export async function verifyClaimBasis(c, { rpcs = [], offline = false, requireS
   for (const [i, s] of c.samples.entries()) {
     const label = `samples[${i}]`;
     if (!check(`${label}: schema`, s?.schema === VOUCHER_CITATION_SCHEMA, s?.schema === VOUCHER_CITATION_SCHEMA ? null : `must be ${VOUCHER_CITATION_SCHEMA}`)) return done("invalid");
-    const r = await verifyCitation(s, { offline: true });
+    const r = await verifyCitation(s, { offline: true, code: codeBlobs });
     if (!check(`${label}: citation`, r.verdict !== "invalid", r.verdict === "invalid" ? `${r.checks.find((x) => !x.ok)?.name}: ${r.checks.find((x) => !x.ok)?.detail ?? "failed"}` : null)) return done("invalid");
+    if (s.code?.runtime && execNodes.length) {
+      // Online: re-execute the sample's executing :code on the verifying node.
+      const pin = r.code;
+      const rr = await checkRuntimeRecord(s.code.runtime, { rpcs: execNodes, at: pin.set_code_block ? s.code.parent?.block_hash : s.block.hash, blobs: codeBlobs, uses: "vouchers", expectCodeHash: pin.executing_hash });
+      if (!check(`${label}: runtime`, rr.status !== "mismatch", rr.detail)) return done("invalid");
+      if (rr.status === "unavailable") runtimeUnavailable = rr.detail;
+    }
     if (!check(`${label}: chain`, s.chain.genesis_hash === genesis, s.chain.genesis_hash === genesis ? null : `sample is on genesis ${s.chain.genesis_hash}`)) return done("invalid");
     if (!check(`${label}: account`, String(s.vouchers?.account_id).toLowerCase() === accountId, "sample is for a different account")) return done("invalid");
     sampleBlocks.push(s.block);
@@ -410,6 +439,15 @@ export async function verifyClaimBasis(c, { rpcs = [], offline = false, requireS
     if (!check(`${label}: inclusion`, inc.ok, inc.ok ? `extrinsic #${r.index} of block #${b.number}` : inc.error)) return done("invalid");
     const read = readClaimExtrinsic(Buffer.from(String(r.extrinsic).slice(2), "hex"));
     if (!check(`${label}: remark`, read.ok, read.ok ? `${read.remark.action} via ${read.call}` : read.error)) return done("invalid");
+    if (r.code !== undefined) {
+      // 0.13.0: the block's executing runtime, run from its proven :code, has the extrinsic format read above.
+      const v = verifyCodeObject(b, r.code);
+      if (!check(`${label}: ${v.ok ? "code" : v.check}`, v.ok, v.ok ? `executing :code ${v.pin.executing_hash}` : v.error)) return done("invalid");
+      if (!check(`${label}: code storage_layout`, r.code.storage_layout === "verified_by_execution" && r.code.runtime !== undefined, "a remark's code must carry its executed runtime")) return done("invalid");
+      const rr = await checkRuntimeRecord(r.code.runtime, { rpcs: execNodes, at: codeStateOf(v.pin, b.hash), blobs: codeBlobs, uses: "remark", offline: !execNodes.length, expectCodeHash: v.pin.executing_hash });
+      if (!check(`${label}: runtime`, rr.status !== "mismatch", rr.detail)) return done("invalid");
+      if (rr.status === "unavailable") runtimeUnavailable = rr.detail;
+    }
     if (!check(`${label}: signer`, read.signer === accountId, "signed by a different account")) return done("invalid");
     if (!check(`${label}: chain`, read.remark.genesis === genesis, "the remark names a different chain")) return done("invalid");
     if (!check(`${label}: recorded`, r.payload === read.payload && r.call === read.call, "recorded call or payload differs from the proven extrinsic")) return done("invalid");
@@ -431,8 +469,8 @@ export async function verifyClaimBasis(c, { rpcs = [], offline = false, requireS
   extra.liens = view.liens;
 
   // 4. Online.
-  const nodes = [...new Map(rpcs.filter(Boolean).map((r) => [hostOf(r.rpcUrl), r])).values()];
   if (offline || nodes.length === 0) {
+    if (specMissing) return done("chain_spec_unavailable");
     check("finality", false, offline ? "skipped (offline)" : "skipped (no RPC)");
     return done("proof_valid_finality_unchecked", { finality_sources: { required: requireSources, confirmed: 0, nodes: [] } });
   }
@@ -449,6 +487,8 @@ export async function verifyClaimBasis(c, { rpcs = [], offline = false, requireS
   const confirmed = results.filter((r) => r.verdict === "valid").length;
   const src = { required: requireSources, confirmed, nodes: results };
   if (bad) { check("finality", false, `${bad.host} contradicts a cited block: ${bad.detail}`); return done("invalid", { finality_sources: src }); }
+  if (specMissing) return done("chain_spec_unavailable", { finality_sources: src });
+  if (confirmed >= Math.max(1, requireSources) && runtimeUnavailable) { check("runtime", false, `the verifying node could not serve an executing :code to re-execute (${runtimeUnavailable}); retry, or pass --code`); return done("runtime_unavailable", { finality_sources: src }); }
   if (confirmed >= Math.max(1, requireSources)) { check("finality", true, `${confirmed} distinct node(s) confirm every cited block as canonical and finalized`); return done("valid", { finality_sources: src }); }
   check("finality", false, `${confirmed} of ${Math.max(1, requireSources)} required node(s) confirm every cited block`);
   return done(results.some((r) => r.verdict === "not_finalized_on_node") ? "not_finalized_on_node" : "proof_valid_finality_unchecked", { finality_sources: src });

@@ -35,6 +35,7 @@ import { createRpc, citeAccounts, citeVouchers, verifyCitation, MAX_ADDRESSES as
 import { citeClaimBasis, verifyClaimBasis, publicHttpsUrl, CLAIM_BASIS_SCHEMA, MAX_CROSS_RPCS } from "../src/claim-basis.mjs";
 import { citeWindow, verifyWindow, WINDOW_SCHEMAS, MAX_DENSE_BLOCKS, MAX_EVENT_BLOCKS } from "../src/window-proof.mjs";
 import { buildClaimRemark } from "../src/claim-remark.mjs";
+import { registerChainSpec } from "../src/chain-spec.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const ROOT_DOCS = {
@@ -62,6 +63,10 @@ export function defaultConfig(env = process.env) {
     webDir: env.WEB_DIR ?? join(ROOT, "web/dist"),
     timeoutMs: Number(env.FETCH_TIMEOUT_MS ?? 10_000),
     demo: env.DEMO === "1",
+    // 0.13.0: a raw chain spec to check codeSubstitutes against, for a chain whose spec is not
+    // pinned in src/chain-spec.mjs (FLOP Testnet's is). Checked and registered at start; a spec
+    // with codeSubstitutes stops the app.
+    chainSpecFile: env.FVT_CHAIN_SPEC ?? null,
     // Alerts: wallets to watch, where to send, how often to check (default 5 min).
     alertAddresses: env.ALERT_ADDRESSES ?? "",
     alertOutputs: parseOutputs(env.ALERT_OUTPUTS ?? (env.ALERT_ADDRESSES ? "console" : "")),
@@ -114,6 +119,7 @@ function cached(ttlMs, fn, now, onFresh) {
 }
 
 export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fetch, now = () => Date.now() } = {}) {
+  if (config.chainSpecFile) registerChainSpec(readFileSync(config.chainSpecFile), { source: "FVT_CHAIN_SPEC / --chain-spec file" });
   // Last successful upstream fetch per source, for the provenance data_path.
   const fetches = {};
   // Only a good answer counts as fetched; an HTTP error cached as a value does not.
@@ -174,14 +180,14 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
    * nodes (FLOP_CROSS_RPC_URLS) and any `rpcUrls` given; `requireSources` says how many distinct hosts must confirm.
    */
   let eventsVerifyInflight = 0;
-  async function verify(citation, { offline = false, rpcUrl = null, rpcUrls = [], requireSources = 1, metadata = [] } = {}) {
+  async function verify(citation, { offline = false, rpcUrl = null, rpcUrls = [], requireSources = 1, metadata = [], code = [] } = {}) {
     if (rpcUrl && !offline) { const u = publicHttpsUrl(rpcUrl); if (!u.ok) throw new Error(`rpc url ${String(rpcUrl).slice(0, 80)}: ${u.error}`); if (config.allowUserRpcUrls === false) throw new Error(USER_RPC_REFUSED); }
     const rpc = offline ? null : rpcUrl ? createRpc({ rpcUrl, fetchImpl, timeoutMs: 10_000 }) : chainRpc;
     if (WINDOW_SCHEMAS.includes(citation?.schema)) {
       const extra = offline ? [] : crossRpcsFrom(rpcUrls);
       const primary = !offline && !rpcUrl && citation.schema === WINDOW_SCHEMAS[1] ? eventsRpc : rpc;
       const rpcs = offline ? [] : [primary, ...(rpcUrl ? [] : configCrossRpcs()), ...extra];
-      const opts = { rpcs, offline, metadata, requireSources: Number.isInteger(requireSources) ? Math.min(Math.max(requireSources, 1), MAX_CROSS_RPCS + 1) : 1 };
+      const opts = { rpcs, offline, metadata, code, requireSources: Number.isInteger(requireSources) ? Math.min(Math.max(requireSources, 1), MAX_CROSS_RPCS + 1) : 1 };
       // An online events verify may read about 0.5 MB of runtime metadata per pin (cached per node and block hash),
       // so at most `eventsVerifyMaxConcurrent` run at once; the hosted limiter already meters the /mcp requests.
       if (offline || citation.schema !== WINDOW_SCHEMAS[1]) return verifyWindow(citation, opts);
@@ -192,9 +198,9 @@ export function createApp(config = defaultConfig(), { fetchImpl = globalThis.fet
     if (citation?.schema === CLAIM_BASIS_SCHEMA) {
       const extra = offline ? [] : crossRpcsFrom(rpcUrls);
       const rpcs = offline ? [] : [rpc, ...(rpcUrl ? [] : configCrossRpcs()), ...extra];
-      return verifyClaimBasis(citation, { rpcs, offline, requireSources: Number.isInteger(requireSources) ? Math.min(Math.max(requireSources, 1), MAX_CROSS_RPCS + 1) : 1 });
+      return verifyClaimBasis(citation, { rpcs, offline, code, requireSources: Number.isInteger(requireSources) ? Math.min(Math.max(requireSources, 1), MAX_CROSS_RPCS + 1) : 1 });
     }
-    return verifyCitation(citation, { rpc, offline });
+    return verifyCitation(citation, { rpc, offline, code });
   }
 
   const USER_RPC_REFUSED = "this server does not accept caller-supplied rpc urls (ALLOW_USER_RPC_URLS=0)";

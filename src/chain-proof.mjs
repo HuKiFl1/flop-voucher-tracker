@@ -28,6 +28,8 @@ import { blake2_256, blake2_128Concat, twox128, fromHex, toHex } from "./hashing
 import { decodeCompact, encodeCompact, proofDb, lookup, ProofError } from "./trie.mjs";
 import { compactCodeProof, citeCodePin, verifyCodePin, storageLayout, headerSignalsRuntimeEnvironmentUpdate } from "./events-proof.mjs";
 import { decodeSs58 } from "./ss58.mjs";
+import { pinRuntime, checkRuntimeRecord } from "./executed-runtime.mjs";
+import { assertChainSpec, chainSpecFor } from "./chain-spec.mjs";
 import {
   VOUCHER_CITATION_SCHEMA, VOUCHER_KINDS, MAX_RECEIPTS, MAX_INSTRUMENTS, PREFIXES as VOUCHER_PREFIXES,
   voucherItems, summarizeVouchers, idFromSingleMapKey,
@@ -202,7 +204,7 @@ export async function citeAccounts(addresses, { rpc = createRpc(), now = () => D
   const accounts = list.map(accountItem);
   const items = [{ kind: "timestamp_now", storage: KINDS.timestamp_now.storage, key: TIMESTAMP_NOW_KEY }, ...accounts];
 
-  return readAtFinalized(items, { rpc, now, schema: CITATION_SCHEMA, claim: (n, h) => `Storage values below are the state of finalized block #${n} (${h}).` });
+  return readAtFinalized(items, { rpc, now, uses: "balance", schema: CITATION_SCHEMA, claim: (n, h) => `Storage values below are the state of finalized block #${n} (${h}).` });
 }
 
 /** The node's finalized head hash; refuses (never falls back to best) if there is none. */
@@ -232,14 +234,16 @@ export async function finalizedBlock(rpc, hash) {
  * finalized head, checks the header hash, and fills value/decoded from the
  * proof itself. Throws instead of returning anything unverified.
  */
-async function readAtFinalized(items, { rpc, now, schema, claim, at = null }) {
+async function readAtFinalized(items, { rpc, now, schema, claim, uses, at = null }) {
   const finalized = at ?? await finalizedHead(rpc);
-  const [header, readProof, genesis, runtime] = await rpc.batch([
+  const [header, readProof, genesis] = await rpc.batch([
     ["chain_getHeader", [finalized]],
     ["state_getReadProof", [items.map((i) => i.key), finalized]],
     ["chain_getBlockHash", [0]],
-    ["state_getRuntimeVersion", [finalized]],
   ]);
+  // 0.13.0: the chain spec must have no codeSubstitutes (blocks run by wasm
+  // that is not in state); refuses otherwise.
+  const chainSpec = await assertChainSpec(String(genesis).toLowerCase(), { rpc });
   const block = blockFromRpcHeader(header);
   const hash = headerHash(block);
   if (hash !== finalized) throw new Error(`header for ${finalized} hashes to ${hash}; refusing to cite it`);
@@ -256,16 +260,25 @@ async function readAtFinalized(items, { rpc, now, schema, claim, at = null }) {
   }
   const time = items.find((i) => i.kind === "timestamp_now")?.decoded;
   const code = await pinCodeAt(rpc, { hash, ...block });
+  // 0.13.0: the executing runtime is executed locally from the proven :code;
+  // its own metadata must have the layout the decoders above read, and the
+  // chain label is ITS Core_version (on a set_code block that is the parent's
+  // code, not the node's state_getRuntimeVersion(block), which names the new one).
+  const { rt, record } = await pinRuntime({ rpc, at: codeStateOf(code, hash), codeHash: code.executing_hash, uses });
+  code.runtime = record;
+  code.storage_layout = "verified_by_execution";
   return {
     schema,
     claim: claim(block.number, hash),
     chain: {
       genesis_hash: String(genesis).toLowerCase(),
-      spec_name: runtime?.specName ?? null,
-      spec_version: runtime?.specVersion ?? null,
-      state_version: runtime?.stateVersion ?? null,
+      spec_name: rt.version.spec_name,
+      spec_version: rt.version.spec_version,
+      transaction_version: rt.version.transaction_version,
+      state_version: rt.version.system_version,
       rpc: rpc.rpcUrl ?? null,
     },
+    chain_spec: chainSpec,
     finality: { ...FINALITY },
     block: { hash, ...block, time: time ? time.iso : null },
     read_at: new Date(now()).toISOString(),
@@ -275,12 +288,15 @@ async function readAtFinalized(items, { rpc, now, schema, claim, at = null }) {
   };
 }
 
+/** The block whose state holds a pin's executing :code: the parent on a set_code block, the block itself otherwise. */
+export const codeStateOf = (pin, blockHash) => (pin.set_code_block ? (pin.parent?.block_hash ?? null) : blockHash);
+
 /**
  * Proves :code at `block` (and at its parent when the header has 0x08).
  * Throws instead of citing storage whose executing layout cannot be pinned
  * (pruned state, missing proof, an inline runtime).
  */
-async function pinCodeAt(rpc, block) {
+export async function pinCodeAt(rpc, block) {
   const read = async (hash) => {
     const rep = await rpc.call("state_getReadProof", [["0x3a636f6465"], hash]);
     if (String(rep?.at ?? hash).toLowerCase() !== hash) throw new Error("state_getReadProof answered for a different block");
@@ -344,7 +360,7 @@ export async function citeVouchers(address, { rpc = createRpc(), now = () => Dat
     ...voucherItems({ accountId, address: addr, instruments, receipts: hints }),
   ];
   const c = await readAtFinalized(items, {
-    rpc, now, at: finalized, schema: VOUCHER_CITATION_SCHEMA,
+    rpc, now, at: finalized, uses: "vouchers", schema: VOUCHER_CITATION_SCHEMA,
     claim: (n, h) => `Voucher balances of ${addr} in the state of finalized block #${n} (${h}).`,
   });
 
@@ -375,6 +391,29 @@ export async function citeVouchers(address, { rpc = createRpc(), now = () => Dat
 
 /* ------------------------------- verifying ------------------------------- */
 /**
+ * Checks a citation's `code` object against block `b` (whose header already
+ * hashes to b.hash): shape, the parent header (on a set_code block) hashing to
+ * b.parent_hash, and the :code proofs. -> { ok, pin } or { ok: false, check, error }.
+ */
+export function verifyCodeObject(b, cd) {
+  const shapeOk = cd && typeof cd === "object" && Array.isArray(cd.proof) && typeof cd.hash === "string" && typeof cd.executing_hash === "string";
+  if (!shapeOk) return { ok: false, check: "code: shape", error: "code must have proof, hash and executing_hash" };
+  if (cd.parent) {
+    const p = cd.parent;
+    const fieldsOk = p && HASH_RE.test(String(p.block_hash)) && HASH_RE.test(String(p.state_root)) && HASH_RE.test(String(p.parent_hash)) && HASH_RE.test(String(p.extrinsics_root)) && Array.isArray(p.digest_logs) && Number.isSafeInteger(p.number);
+    if (!fieldsOk) return { ok: false, check: "code: parent header", error: "code.parent is missing header fields" };
+    const ph = { hash: p.block_hash, number: p.number, parent_hash: p.parent_hash, state_root: p.state_root, extrinsics_root: p.extrinsics_root, digest_logs: p.digest_logs };
+    let hh; try { hh = headerHash(ph); } catch (e) { hh = `error: ${e.message}`; }
+    if (hh !== p.block_hash) return { ok: false, check: "code: parent header hash", error: `parent header fields hash to ${hh}` };
+    if (p.block_hash !== b.parent_hash) return { ok: false, check: "code: parent header hash", error: "parent is not this block's parent" };
+  }
+  let pin;
+  try { pin = verifyCodePin(b, cd); } catch (e) { return { ok: false, check: "code: proof", error: e.message }; }
+  if (pin.hash !== String(cd.hash).toLowerCase() || pin.executing_hash !== String(cd.executing_hash).toLowerCase()) return { ok: false, check: "code: proof", error: `proof gives executing :code ${pin.executing_hash}` };
+  return { ok: true, pin };
+}
+
+/**
  * Checks a citation. Offline checks always run:
  *   shape · header hash · per-item key derivation · trie proof against
  *   state_root · stored value · decoded fields · block time
@@ -386,9 +425,11 @@ export async function citeVouchers(address, { rpc = createRpc(), now = () => Dat
  *   "invalid"                          any check failed (terminal; a later RPC answer cannot flip it)
  *   "proof_valid_finality_unchecked"   offline checks pass; finality not confirmed (offline, or RPC error) — retry later
  *   "not_finalized_on_node"            offline checks pass, but the node has not finalized that height yet — retry later
+ *   "chain_spec_unavailable"           no checked chain spec for the genesis (pass --chain-spec), so codeSubstitutes cannot be ruled out — retry with it
+ *   "runtime_unavailable"              (0.13 citations) the node could not serve the executing :code to re-execute — retry, or pass --code
  * The answer is always "as of" the cited block, never the current state.
  */
-export async function verifyCitation(citation, { rpc = null, offline = false } = {}) {
+export async function verifyCitation(citation, { rpc = null, offline = false, code: codeBlobs = [] } = {}) {
   const checks = [];
   const extraOut = {};
   const check = (name, ok, detail = null) => { checks.push({ name, ok: !!ok, ...(detail ? { detail } : {}) }); return !!ok; };
@@ -407,6 +448,15 @@ export async function verifyCitation(citation, { rpc = null, offline = false } =
   const shapeErr = shapeError(citation);
   if (!check("shape", !shapeErr, shapeErr)) return done("invalid");
   const b = citation.block;
+
+  // 1a. Chain spec (0.13.0, every citation): a checked spec for this genesis
+  // with no codeSubstitutes. A substitute means blocks ran wasm not in state.
+  const spec = chainSpecFor(citation.chain.genesis_hash);
+  // Missing spec / unserved runtime are retries, returned only after every other check (invalid wins).
+  const specMissing = !spec;
+  let runtimeUnavailable = null;
+  if (!spec) check("chain_spec", false, `no checked chain spec for genesis ${citation.chain.genesis_hash}; pass the raw chain spec (--chain-spec) so codeSubstitutes can be checked`);
+  else if (!check("chain_spec", !spec.code_substitutes?.length, spec.code_substitutes?.length ? `codeSubstitutes at block(s) ${spec.code_substitutes.join(", ")}` : `no codeSubstitutes (${spec.source})`)) return done("invalid");
 
   // 2. Header fields hash to the cited block hash (binds state_root to the hash).
   let h;
@@ -458,23 +508,26 @@ export async function verifyCitation(citation, { rpc = null, offline = false } =
   // has no `code` field and still verifies (storage layout not pinned).
   if (citation.code !== undefined) {
     const cd = citation.code;
-    const shapeOk = cd && typeof cd === "object" && Array.isArray(cd.proof) && typeof cd.hash === "string" && typeof cd.executing_hash === "string";
-    if (!check("code: shape", shapeOk, shapeOk ? null : "code must have proof, hash and executing_hash")) return done("invalid");
-    if (cd.parent) {
-      const p = cd.parent;
-      const fieldsOk = p && HASH_RE.test(String(p.block_hash)) && HASH_RE.test(String(p.state_root)) && HASH_RE.test(String(p.parent_hash)) && HASH_RE.test(String(p.extrinsics_root)) && Array.isArray(p.digest_logs) && Number.isSafeInteger(p.number);
-      if (!check("code: parent header", fieldsOk, fieldsOk ? null : "code.parent is missing header fields")) return done("invalid");
-      const ph = { hash: p.block_hash, number: p.number, parent_hash: p.parent_hash, state_root: p.state_root, extrinsics_root: p.extrinsics_root, digest_logs: p.digest_logs };
-      let hh; try { hh = headerHash(ph); } catch (e) { hh = `error: ${e.message}`; }
-      if (!check("code: parent header hash", hh === p.block_hash && p.block_hash === b.parent_hash, hh === p.block_hash ? (p.block_hash === b.parent_hash ? null : "parent is not this block's parent") : `parent header fields hash to ${hh}`)) return done("invalid");
-    }
-    let pin;
-    try { pin = verifyCodePin(b, cd); }
-    catch (e) { check("code: proof", false, e.message); return done("invalid"); }
-    const layout = storageLayout(pin.executing_hash);
+    const v = verifyCodeObject(b, cd);
+    if (!v.ok) { check(v.check, false, v.error); return done("invalid"); }
+    const pin = v.pin;
     if (!check("code: proof", pin.hash === String(cd.hash).toLowerCase() && pin.executing_hash === String(cd.executing_hash).toLowerCase(), `executing :code ${pin.executing_hash}`)) return done("invalid");
-    if (!check("code: storage_layout", cd.storage_layout === layout, `storage_layout is ${layout} for executing :code ${pin.executing_hash}`)) return done("invalid");
-    extraOut.code = { hash: pin.hash, executing_hash: pin.executing_hash, set_code_block: pin.set_code_block, storage_layout: layout };
+    if (cd.runtime !== undefined) {
+      // 0.13.0: the layout is verified by executing that :code; re-execute.
+      const uses = citation.schema === VOUCHER_CITATION_SCHEMA ? "vouchers" : "balance";
+      if (!check("code: storage_layout", cd.storage_layout === "verified_by_execution", `storage_layout is ${cd.storage_layout}`)) return done("invalid");
+      const r = await checkRuntimeRecord(cd.runtime, { rpcs: rpc ? [rpc] : [], at: codeStateOf(pin, b.hash), blobs: codeBlobs, uses, offline: offline || !rpc, expectCodeHash: pin.executing_hash });
+      if (r.status === "mismatch") { check("code: runtime", false, r.detail); return done("invalid"); }
+      const rv = cd.runtime;
+      const labelOk = citation.chain.spec_name === rv.spec_name && citation.chain.spec_version === rv.spec_version && (citation.chain.transaction_version ?? null) === (rv.transaction_version ?? null);
+      if (!check("code: chain label", labelOk, `chain says ${citation.chain.spec_name}/${citation.chain.spec_version} tx ${citation.chain.transaction_version}, executing runtime ${rv.spec_name}/${rv.spec_version} tx ${rv.transaction_version}`)) return done("invalid");
+      if (r.status === "unavailable") { check("code: runtime", false, r.detail); runtimeUnavailable = r.detail; } else check("code: runtime", true, r.detail);
+      extraOut.code = { hash: pin.hash, executing_hash: pin.executing_hash, set_code_block: pin.set_code_block, storage_layout: "verified_by_execution", runtime: { ...rv, reexecuted: r.status === "ok" } };
+    } else {
+      const layout = storageLayout(pin.executing_hash);
+      if (!check("code: storage_layout", cd.storage_layout === layout, `storage_layout is ${layout} for executing :code ${pin.executing_hash} (0.12 citation: by known code hash)`)) return done("invalid");
+      extraOut.code = { hash: pin.hash, executing_hash: pin.executing_hash, set_code_block: pin.set_code_block, storage_layout: layout };
+    }
   } else {
     check("code", true, "not proven (citation predates 0.12.0); storage layout is assumed from LastRuntimeUpgrade / the node's runtime version");
   }
@@ -491,10 +544,13 @@ export async function verifyCitation(citation, { rpc = null, offline = false } =
   // 4. Online: the cited block exists on a node, is canonical and finalized.
   if (offline || !rpc) {
     check("finality", false, offline ? "skipped (offline)" : "skipped (no RPC)");
+    if (specMissing) return done("chain_spec_unavailable", { items });
     return done("proof_valid_finality_unchecked", { items });
   }
   const online = await checkBlockOnNode(rpc, b, citation.chain.genesis_hash);
   for (const c of online.checks) checks.push(c);
+  if (online.verdict !== "invalid" && specMissing) return done("chain_spec_unavailable", { items });
+  if (online.verdict === "valid" && runtimeUnavailable) return done("runtime_unavailable", { items });
   return done(online.verdict, {
     items,
     ...(online.verdict === "valid" ? { verified_against: rpc.rpcUrl ?? null } : {}),

@@ -358,18 +358,26 @@ test("pruned state: a :code read the node cannot serve is named, the blocks that
   await assert.rejects(cite(SWAP, { retries: 0 }, { pruned: { 100: true } }), /layout is not pinned|:code at #100/);
 });
 
-test("pruned metadata at the pin (code proven, metadata not servable): the blocks are named, verify online is metadata_unavailable (retry), offline with the supplied metadata is fine", async () => {
-  const { c } = await cite(SWAP, { retries: 0 }, { prunedMetadata: { 105: true } });
-  assert.deepEqual(c.result.events.missing.map((m) => m.block), [106, 107, 108]);
+test("0.13.0: node metadata pruned at the pin no longer matters (metadata comes from executing the :code); a :code blob no node can serve names the blocks, verify online is metadata_unavailable, offline with --code is fine", async () => {
+  // Metadata unservable at 105: the swapped code is executed from its blob instead; nothing is missing.
+  const pm = await cite(SWAP, { retries: 0 }, { prunedMetadata: { 105: true } });
+  assert.deepEqual(pm.c.result.events.missing, []);
+  assert.ok(pm.c.events.metadata.every((p) => p.runtime.metadata_source === "local_execution"));
+  // Swap and swap back: "swapped" is only in the states of 105 and 106. Its blob pruned there -> 106, 107 undecodable.
+  const BACK = { ...SWAP, code: { 105: "swapped", 107: "code-spec-1014042" }, envUpdated: { 105: true, 107: true } };
+  const { c } = await cite(BACK, { retries: 0 }, { prunedCodeBlob: { 105: true, 106: true } });
+  assert.deepEqual(c.result.events.missing.map((m) => m.block), [106, 107]);
   assert.match(c.result.events.missing[0].reason, /no metadata pinned for :code/);
-  assert.equal(c.events.metadata.length, 1);
-  const ch = makeWindowChain(SWAP);
-  const gone = windowRpc(ch, { prunedMetadata: { 100: true } });
-  clearMetadataCache();
-  const good = await cite(SWAP);
+  const good = await cite(BACK);
+  const ch = makeWindowChain(BACK);
+  const gone = windowRpc(ch, { prunedCodeBlob: { 105: true } });
   clearMetadataCache();
   const v = await verifyWindow(good.c, { rpcs: [gone.rpc] });
-  assert.equal(v.verdict, "metadata_unavailable");
+  assert.equal(v.verdict, "metadata_unavailable", JSON.stringify(failed(v)));
+  clearMetadataCache();
+  const off = await verifyWindow(good.c, { offline: true, code: [ch.codeBytes("swapped"), ch.codeBytes("code-spec-1014042")] });
+  assert.equal(off.verdict, "proof_valid_finality_unchecked", JSON.stringify(failed(off)));
+  assert.ok(off.checks.some((x) => /re-executed/.test(x.detail ?? "")));
 });
 
 /* ------------------------- cross-checks on the code read ------------------------- */

@@ -136,7 +136,7 @@ test("docs describe events completeness (0.11.0): flag, schema, verdicts, metada
   assert.match(agents, /prove-window <ss58> \[--from <n\|0x\.\.>\] \[--to <n\|0x\.\.>\] \[--span N\] \[--every-block\] \[--events\]/);
   assert.ok(hosting.includes("WINDOW_MAX_EVENT_BLOCKS") && render.includes("WINDOW_MAX_EVENT_BLOCKS"));
   assert.match(changelog, /^## 0\.11\.0/m);
-  assert.equal(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version, "0.12.0");
+  assert.equal(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version, "0.13.0");
 });
 
 test("docs describe executing code per block (0.12.0): code hash key, modes, swap kinds, fail-closed rules and stated limits", () => {
@@ -148,9 +148,29 @@ test("docs describe executing code per block (0.12.0): code hash key, modes, swa
     for (const f of ["silent_code_swap", "code_every_block", "undeclared_code_change"]) assert.ok(doc.includes(f), `${name} mentions ${f}`);
   }
   for (const [name, doc] of [["README", readme], ["AGENTS", agents], ["SKILL", skill]]) assert.ok(/archive node/.test(doc), `${name} says an archive node is needed`);
-  for (const doc of [readme, agents]) for (const f of ["Executing code per block (0.12.0)", "0x3a636f6465", "blake2_256(:code)", "code_swap_spec_unobserved", "noop_code_write", "storage_layout", "KNOWN_CODE_HASHES", "--code-every-block", "code=every_block", "wasm is not executed", "wasm-runtime-overrides", "apply_authorized_upgrade", "state version 0"]) assert.ok(doc.includes(f), `docs mention ${f}`);
+  for (const doc of [readme, agents]) for (const f of ["Executing code per block (0.12.0)", "0x3a636f6465", "blake2_256(:code)", "code_swap_spec_unobserved", "noop_code_write", "storage_layout", "KNOWN_CODE_HASHES", "--code-every-block", "code=every_block", "wasm-runtime-overrides", "apply_authorized_upgrade", "state version 0"]) assert.ok(doc.includes(f), `docs mention ${f}`);
   assert.match(changelog, /^## 0\.12\.0/m);
   for (const f of ["silent_code_swap", "set_code_without_checks", "Out of scope", "Fixed", "pruned"]) assert.ok(review.includes(f), `self-review mentions ${f}`);
+  const bad = new RegExp(["fl" + "ood", "n4" + "e", "gm" + "ail", "/ho" + "me/", "/work" + "space/"].join("|"), "i");
+  assert.ok(!bad.test(review), "self-review carries nothing personal or local");
+});
+
+test("docs describe the executed runtime and chain spec (0.13.0): local execution, cross-check, codeSubstitutes, verdicts and out-of-scope assumptions", () => {
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  const llms = readFileSync(new URL("../llms.txt", import.meta.url), "utf8");
+  const changelog = readFileSync(new URL("../CHANGELOG.md", import.meta.url), "utf8");
+  const review = readFileSync(new URL("../docs/self-review-0.13.0.md", import.meta.url), "utf8");
+  const skill2 = readFileSync(new URL("../skills/flop-voucher-tracker/SKILL.md", import.meta.url), "utf8");
+  assert.equal(skill, skill2, "both SKILL.md copies match");
+  for (const [name, doc] of [["README", readme], ["AGENTS", agents], ["SKILL", skill], ["llms", llms]]) {
+    for (const f of ["Metadata_metadata", "codeSubstitutes", "verified_by_execution", "runtime_unavailable", "chain_spec_unavailable", "--chain-spec", "22.15"]) assert.ok(doc.includes(f), `${name} mentions ${f}`);
+  }
+  for (const doc of [readme, agents]) {
+    for (const f of ["Executed runtime and chain spec (0.13.0)", "missing_host_function", "node_disagrees", "layout_changed", "--code <file>", "FVT_CHAIN_SPEC", "sync_state_genSyncSpec", "485ecb44635609ab261ea3002c3c9fdc7a5dab38caf28a86f654cadf443893be", "Out of scope (each with its assumption)", "Executor determinism", ":heappages", "Chain-spec source"]) assert.ok(doc.includes(f), `docs mention ${f}`);
+  }
+  assert.match(changelog, /^## 0\.13\.0/m);
+  assert.match(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).engines.node, /22\.15/);
+  for (const f of ["codeSubstitutes", "Out of scope", "Fixed", "Terminal states never downgrade", "order independent", "Executor determinism"]) assert.ok(review.includes(f), `self-review mentions ${f}`);
   const bad = new RegExp(["fl" + "ood", "n4" + "e", "gm" + "ail", "/ho" + "me/", "/work" + "space/"].join("|"), "i");
   assert.ok(!bad.test(review), "self-review carries nothing personal or local");
 });

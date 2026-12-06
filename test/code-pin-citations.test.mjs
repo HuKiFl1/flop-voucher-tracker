@@ -8,7 +8,7 @@ import { citeAccounts, verifyCitation } from "../src/chain-proof.mjs";
 import { citeVouchers } from "../src/chain-proof.mjs";
 import { citeClaimBasis, verifyClaimBasis } from "../src/claim-basis.mjs";
 import { citeWindow, verifyWindow, clearMetadataCache } from "../src/window-proof.mjs";
-import { syntheticState, syntheticRpc, ALICE, ALICE_ID } from "./helpers/synthetic-vouchers.mjs";
+import { syntheticState, syntheticRpc, runtimeInfo, ALICE, ALICE_ID } from "./helpers/synthetic-vouchers.mjs";
 import { FX_ABSENT } from "./helpers/fake-chain.mjs";
 import { makeChain, chainRpc } from "./helpers/synthetic-chain.mjs";
 import { makeWindowChain, windowRpc } from "./helpers/synthetic-window.mjs";
@@ -17,11 +17,10 @@ import { blake2_256, toHex } from "../src/hashing.mjs";
 const E = 10n ** 18n;
 const HEIGHTS = [1000, 1600, 2200];
 
-function codeBytes(label) {
-  return Buffer.from(`synthetic runtime code :: ${label} :: `.padEnd(64, "x"));
-}
-const HASH_A = toHex(blake2_256(codeBytes("code-spec-1014042")));
-const HASH_B = toHex(blake2_256(codeBytes("swapped")));
+// 0.13.0: each label is a real synthetic wasm runtime (helpers/synthetic-runtime.mjs).
+const codeBytes = (label) => runtimeInfo(label).blob;
+const HASH_A = runtimeInfo("code-spec-1014042").hash;
+const HASH_B = runtimeInfo("swapped").hash;
 
 /* ------------------------------- prove_balance ------------------------------- */
 test("prove_balance: pins executing :code at the cited state; a pre-0.12 citation still verifies", async () => {
@@ -31,7 +30,7 @@ test("prove_balance: pins executing :code at the cited state; a pre-0.12 citatio
   assert.equal(c.code.executing_hash, HASH_A);
   assert.equal(c.code.hash, HASH_A);
   assert.equal(c.code.set_code_block, false);
-  assert.equal(c.code.storage_layout, "unverified");
+  assert.equal(c.code.storage_layout, "verified_by_execution");
   assert.ok(c.code.proof.length >= 1);
   assert.equal((await verifyCitation(c, { rpc })).verdict, "valid");
   const { code, ...old } = c;
@@ -108,7 +107,7 @@ test("prove_claim_basis: same-spec swap with unchanged layout is recorded and th
   assert.equal(c.basis.code.swaps.length, 1);
   assert.deepEqual(c.basis.code.swaps[0].between, [1000, 1600]);
   assert.equal(c.basis.code.swaps[0].kind, "silent_code_swap");
-  assert.equal(c.basis.code.storage_layout, "unverified");
+  assert.equal(c.basis.code.storage_layout, "verified_by_execution");
   assert.equal(c.basis.sizing.basis_vouchers, "8");
   const v = await verifyClaimBasis(c, { rpcs: [rpc] });
   assert.equal(v.verdict, "valid", JSON.stringify(v.checks.filter((x) => !x.ok)));

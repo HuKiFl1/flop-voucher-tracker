@@ -20,7 +20,9 @@ const clone = (x) => structuredClone(x);
 const h = (s) => "0x" + createHash("sha256").update(s).digest("hex");
 const failed = (r) => r.checks.find((c) => !c.ok)?.name;
 const shuffle = (xs) => [...xs].reverse();
-const RPC_METHODS = new Set(["chain_getFinalizedHead", "chain_getHeader", "chain_getBlockHash", "chain_getBlock", "state_getReadProof", "state_getRuntimeVersion", "state_getKeysPaged"]);
+const RPC_METHODS = new Set(["chain_getFinalizedHead", "chain_getHeader", "chain_getBlockHash", "chain_getBlock", "state_getReadProof", "state_getRuntimeVersion", "state_getKeysPaged",
+  // 0.13.0: the :code blob to execute locally, the node metadata it is cross-checked against, the node's chain spec (if exposed).
+  "state_getStorage", "state_getMetadata", "sync_state_genSyncSpec"]);
 
 const HEIGHTS = [1000, 1600, 2200];
 function standard(extra = {}) {
@@ -149,7 +151,9 @@ test("adversarial: a runtime upgrade inside the window is refused by the prover 
   const d = clone(c); d.samples[2].chain.spec_version = 1014043;
   const r = await verifyClaimBasis(d, { offline: true });
   assert.equal(r.verdict, "invalid");
-  assert.match(failed(r), /spec_version_uniform/);
+  // 0.13.0: the sample's own check catches it first (its chain label must be its executed runtime's).
+  assert.match(failed(r), /spec_version_uniform|samples\[2\]: citation/);
+  assert.match(JSON.stringify(r.checks), /chain label|spec_version_uniform/);
 });
 test("adversarial: block time that does not increase with height is refused", async () => {
   await assert.rejects(cite(makeChain({ heights: HEIGHTS, time: { 1600: 1_764_000_000_000 } })), /block time does not increase/);

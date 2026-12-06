@@ -14,7 +14,8 @@ import { orderedTrie } from "../../src/ordered-trie.mjs";
 import { systemAccountKey, SYSTEM_LAST_RUNTIME_UPGRADE_KEY, encodeLastRuntimeUpgrade } from "../../src/window-proof.mjs";
 import { buildTrie } from "./synthetic-trie.mjs";
 import { minimalProof } from "./minimal-proof.mjs";
-import { ALICE, ALICE_ID, BOB, BOB_ID, INSTR, SYN_GENESIS, PALLET } from "./synthetic-vouchers.mjs";
+import { ALICE, ALICE_ID, BOB, BOB_ID, INSTR, SYN_GENESIS, PALLET, runtimeInfo } from "./synthetic-vouchers.mjs";
+import { specOfLabel } from "./synthetic-runtime.mjs";
 import { signedRemark, inherent, bindPayload, pledgePayload } from "./synthetic-chain.mjs";
 import { syntheticMetadata, encodeEvents } from "./synthetic-metadata.mjs";
 import { SYSTEM_EVENTS_KEY, SYSTEM_EVENT_COUNT_KEY, CODE_KEY } from "../../src/events-proof.mjs";
@@ -57,7 +58,21 @@ export function makeWindowChain(spec = {}) {
   const blocks = new Map();
   // :code in block n's state. Default: a code named after the spec that runs block n+1 (so an ordinary upgrade changes it).
   const codeLabelAt = (n) => { const ks = Object.keys(spec.code ?? {}).map(Number).filter((k) => k <= n).sort((a, b) => a - b); return ks.length ? spec.code[ks[ks.length - 1]] : `code-spec-${latest(spec.spec, n + 1, 1014042)}`; };
-  const codeBytes = (label) => Buffer.from(`synthetic runtime code :: ${label} :: `.padEnd(64, "x"));
+  // Each label is a real synthetic wasm runtime (synthetic-runtime.mjs): its Core_version is
+  // the spec that first runs after it appears ("code-spec-<n>" runs n), its Metadata_metadata
+  // is metaByCode[label] ?? metaOpts[that spec].
+  const firstState = new Map();
+  for (let n = from - 1; n <= to; n++) { const l = codeLabelAt(n); if (!firstState.has(l)) firstState.set(l, n); }
+  const runtimes = new Map();
+  const runtimeOf = (label) => {
+    if (!runtimes.has(label)) {
+      const first = firstState.get(label) ?? from;
+      const sv = specOfLabel(label, latest(spec.spec, first + 1, 1014042));
+      runtimes.set(label, runtimeInfo(label, { spec_version: sv, spec_name: latest(spec.specName, first + 1, "flop-testnet"), metaOpts: spec.metaByCode?.[label] ?? spec.metaOpts?.[sv] ?? {}, ...(spec.codeOpts?.[label] ?? {}) }));
+    }
+    return runtimes.get(label);
+  };
+  const codeBytes = (label) => runtimeOf(label).blob;
   let parent = h("parent-of-window");
   for (let n = from; n <= to; n++) {
     const entries = [[keys.instrumentCount(), encode.u32(spec.instrumentCount ?? 3)]];
@@ -100,13 +115,17 @@ export function makeWindowChain(spec = {}) {
   const mdCache = new Map();
   const metadataAt = (n) => { const v = specAt(n); if (!mdCache.has(v)) mdCache.set(v, toHex(syntheticMetadata(spec.metaOpts?.[v] ?? {}))); return mdCache.get(v); };
   // What Metadata_metadata returns when called at block n's hash: the runtime in n's state (it executes n+1).
-  const metadataAtState = (n) => { const label = codeLabelAt(n); const o = spec.metaByCode?.[label]; return o ? toHex(syntheticMetadata(o)) : metadataAt(n + 1); };
-  return { from, to, blocks, byHash, head: blocks.get(to), specAt, metadataAt, metadataAtState, codeLabelAt, codeBytes };
+  const metadataAtState = (n) => toHex(runtimeOf(codeLabelAt(n)).metadata);
+  return { from, to, blocks, byHash, head: blocks.get(to), specAt, metadataAt, metadataAtState, codeLabelAt, codeBytes, runtimeOf };
 }
 
 const rpcHeader = (b) => ({ parentHash: b.parent_hash, number: "0x" + b.number.toString(16), stateRoot: b.state_root, extrinsicsRoot: b.extrinsics_root, digest: { logs: b.digest_logs } });
 
-/** Fake node. ctl: url, finalizedHeight, canonical {n: hash}, genesis, keysPaged(prefix, n) override, fullProofs, dropFromProof {n: count} */
+/**
+ * Fake node. ctl: url, finalizedHeight, canonical {n: hash}, genesis, keysPaged(prefix, n) override, fullProofs, dropFromProof {n: count},
+ * metadata (hex or n => hex: what state_getMetadata answers instead of the state's runtime), runtimeVersion (spec number or n => number),
+ * codeBlob (hex served for :code), noCodeBlob, prunedCodeBlob {n: true} (state_getStorage(:code) fails there), syncSpec (sync_state_genSyncSpec answer).
+ */
 export function windowRpc(chain, ctl = {}) {
   const url = ctl.url ?? "https://rpc-w.synthetic.example";
   ctl.calls = ctl.calls ?? {};
@@ -149,14 +168,28 @@ export function windowRpc(chain, ctl = {}) {
         const b = params?.[0] ? chain.byHash.get(params[0]) : chain.head;
         // The runtime that runs block N+1 is the one in N's state: the synthetic upgrade lands at the block where spec changes.
         const n = b ? b.block.number : chain.to;
-        return ok({ specName: "flop-testnet", specVersion: ctl.runtimeVersion ?? (chain.specAt(n + 1)), stateVersion: 1 });
+        const v = chain.runtimeOf(chain.codeLabelAt(n)).version;
+        const sv = typeof ctl.runtimeVersion === "function" ? ctl.runtimeVersion(n) : ctl.runtimeVersion;
+        return ok({ ...v, specVersion: sv ?? v.specVersion });
       }
+      case "state_getStorage": {
+        const b = params?.[1] ? chain.byHash.get(params[1]) : chain.head;
+        if (!b) return fail("Unknown block");
+        if (params?.[0] === CODE_KEY) {
+          ctl.codeBlobReads = (ctl.codeBlobReads ?? 0) + 1;
+          if (ctl.pruned?.[b.block.number] || ctl.prunedCodeBlob?.[b.block.number] || ctl.noCodeBlob) return fail("State already discarded for block");
+          if (ctl.codeBlob !== undefined) return ok(ctl.codeBlob);
+        }
+        const e = b.entries.find(([k]) => k === params?.[0]);
+        return ok(e ? toHex(e[1]) : null);
+      }
+      case "sync_state_genSyncSpec": return ctl.syncSpec ? ok(ctl.syncSpec) : fail();
       case "state_getMetadata": {
         ctl.metadataCalls = (ctl.metadataCalls ?? 0) + 1;
         if (ctl.noMetadata) return fail("metadata unavailable");
         const b = params?.[0] ? chain.byHash.get(params[0]) : chain.head;
         if (!b) return fail("Unknown block");
-        if (ctl.metadata) return ok(ctl.metadata);
+        if (ctl.metadata) return ok(typeof ctl.metadata === "function" ? ctl.metadata(b.block.number) : ctl.metadata);
         const n = b.block.number;
         if (ctl.prunedMetadata?.[n]) return fail("State already discarded");
         return ok(chain.metadataAtState(n));

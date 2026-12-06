@@ -132,7 +132,7 @@ test("tampering is invalid: dropped events proof, dropped proof node, edited ver
   const foreign = clone(c); foreign.events.proofs.push({ block_hash: "0x" + "ee".repeat(32), proof: [] });
   v = await verifyWindow(foreign, { rpcs }); assert.equal(v.verdict, "invalid"); assert.match(failed(v).detail, /no header/);
   const pin = clone(c); pin.events.metadata[0].hash = "0x" + "12".repeat(32);
-  v = await verifyWindow(pin, { rpcs }); assert.equal(v.verdict, "invalid"); assert.match(failed(v).detail, /not the pinned/);
+  v = await verifyWindow(pin, { rpcs }); assert.equal(v.verdict, "invalid"); assert.match(failed(v).detail, /not the pinned|does not match the pin|disagrees|different metadata_hash|hashes to/);
   const at = clone(c); at.events.metadata[0].at = "0x" + "34".repeat(32);
   v = await verifyWindow(at, { rpcs }); assert.equal(v.verdict, "invalid");
   const v1 = clone(c); v1.schema = WINDOW_SCHEMA;
@@ -141,17 +141,23 @@ test("tampering is invalid: dropped events proof, dropped proof node, edited ver
   v = await verifyWindow(v2, { rpcs }); assert.equal(v.verdict, "invalid");
 });
 
-test("metadata: a node that serves other metadata or another runtime at the pinned block is invalid; none at all is a retry", async () => {
+test("metadata: a node that serves other metadata or another runtime at the pinned block is invalid; no :code blob is a retry; no metadata is only an unanswered cross-check (0.13.0)", async () => {
   const { c, ch } = await cite({});
   const liar = windowRpc(ch, { url: "https://liar.synthetic.example", metadata: toHex(syntheticMetadata({ ledgerIssuedIndex: 9 })) });
   let v = await verifyWindow(c, { rpcs: [liar.rpc] });
-  assert.equal(v.verdict, "invalid"); assert.match(failed(v).detail, /not the pinned/);
+  assert.equal(v.verdict, "invalid"); assert.match(failed(v).detail, /not the pinned|does not match the pin|disagrees|different metadata_hash|hashes to/);
   const wrongRt = windowRpc(ch, { url: "https://rt.synthetic.example", runtimeVersion: 1014043 });
   v = await verifyWindow(c, { rpcs: [wrongRt.rpc] });
   assert.equal(v.verdict, "invalid");
   const none = windowRpc(ch, { url: "https://none.synthetic.example", noMetadata: true });
+  clearMetadataCache();
   v = await verifyWindow(c, { rpcs: [none.rpc] });
-  assert.equal(v.verdict, "metadata_unavailable"); assert.equal(v.terminal, false);
+  assert.equal(v.verdict, "valid", JSON.stringify(failed(v)));
+  assert.ok(v.checks.some((x) => /cross-check unanswered/.test(x.detail ?? "")));
+  const noBlob = windowRpc(ch, { url: "https://noblob.synthetic.example", noCodeBlob: true });
+  clearMetadataCache();
+  v = await verifyWindow(c, { rpcs: [noBlob.rpc] });
+  assert.ok(["metadata_unavailable", "runtime_unavailable"].includes(v.verdict), v.verdict); assert.equal(v.terminal, false);
 });
 
 test("offline: needs metadata hashing to the pin (supplied, or already loaded); otherwise metadata_unavailable, never a guess", async () => {
@@ -175,7 +181,7 @@ test("a cross-check node serving different metadata for the pinned block makes c
   const ch = makeWindowChain({});
   const a = windowRpc(ch, { url: "https://a.synthetic.example" });
   const b = windowRpc(ch, { url: "https://b.synthetic.example", metadata: toHex(syntheticMetadata({ ledgerIssuedIndex: 9 })) });
-  await assert.rejects(citeWindow(ALICE, { rpc: a.rpc, crossRpcs: [b.rpc], from: 100, events: true }), /serves different metadata/);
+  await assert.rejects(citeWindow(ALICE, { rpc: a.rpc, crossRpcs: [b.rpc], from: 100, events: true }), /serves different metadata|disagrees with the executed runtime/);
 });
 
 test("order independence: shuffled events proofs, headers and pins verify to the same result", async () => {

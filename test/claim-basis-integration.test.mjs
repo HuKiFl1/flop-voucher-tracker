@@ -1,5 +1,6 @@
 // 0.9.0 wiring: app, MCP tools, HTTP routes and the CLI over the synthetic chain. No network.
 import { test } from "node:test";
+import { synEnv } from "./helpers/synthetic-chain-spec.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -125,14 +126,14 @@ test("HTTP: /api/prove-claim-basis 200, 400 on bad input, /api/claim-remark", as
   } finally { await app.stop(); }
 });
 
-const cli = (args, opts = {}) => spawnSync(process.execPath, ["src/cli.mjs", ...args], { cwd: root, encoding: "utf8", ...opts });
+const cli = (args, opts = {}) => spawnSync(process.execPath, ["src/cli.mjs", ...args], { cwd: root, encoding: "utf8", env: synEnv(), ...opts });
 
 test("CLI: claim-remark prints a payload, exits 2 on bad input; usage lists the new commands", () => {
   const ok = cli(["claim-remark", "--action", "bind", "--evm", "0x" + "11".repeat(20), "--evm-chain-id", "998", "--nonce", "1"]);
   assert.equal(ok.status, 0);
   assert.equal(JSON.parse(ok.stdout).bytes, 99);
   assert.equal(cli(["claim-remark", "--action", "bind"]).status, 2);
-  const help = execFileSync(process.execPath, ["src/cli.mjs", "--help"], { cwd: root, encoding: "utf8" });
+  const help = execFileSync(process.execPath, ["src/cli.mjs", "--help"], { cwd: root, encoding: "utf8", env: synEnv() });
   for (const t of ["prove-claim-basis", "claim-remark", "--require-sources"]) assert.ok(help.includes(t), t);
   assert.equal(cli(["prove-claim-basis", "nope"]).status, 2);
   assert.equal(cli(["prove-claim-basis", ALICE, "--samples", "x"]).status, 2);

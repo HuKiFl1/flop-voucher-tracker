@@ -1,6 +1,7 @@
 // 0.10.0 wiring: app, MCP tool, HTTP route, hosted limits and the CLI for
 // window proofs, over the synthetic linked chain. No network.
 import { test } from "node:test";
+import { synEnv } from "./helpers/synthetic-chain-spec.mjs";
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
@@ -100,18 +101,18 @@ test("hosted: a window proof costs 10 limiter hits", async () => {
 });
 
 test("CLI: prove-window is listed; verify exits 3 offline-unchecked and 1 when tampered", async () => {
-  const help = execFileSync(process.execPath, ["src/cli.mjs", "--help"], { cwd: root, encoding: "utf8" });
+  const help = execFileSync(process.execPath, ["src/cli.mjs", "--help"], { cwd: root, encoding: "utf8", env: synEnv() });
   assert.match(help, /prove-window <ss58>/);
   const { app, dir } = setup();
   const c = await app.proveWindow(ALICE, { from: 100, everyBlock: true });
   const f = join(dir, "w.json");
   writeFileSync(f, JSON.stringify(c));
-  const r = spawnSync(process.execPath, ["src/cli.mjs", "verify", f, "--offline"], { cwd: root, encoding: "utf8" });
+  const r = spawnSync(process.execPath, ["src/cli.mjs", "verify", f, "--offline"], { cwd: root, encoding: "utf8", env: synEnv() });
   assert.equal(r.status, 3, r.stdout);
   const t = { ...c, result: { ...c.result, gap: "empty" } };
   writeFileSync(f, JSON.stringify(t));
-  const r2 = spawnSync(process.execPath, ["src/cli.mjs", "verify", f, "--offline"], { cwd: root, encoding: "utf8" });
+  const r2 = spawnSync(process.execPath, ["src/cli.mjs", "verify", f, "--offline"], { cwd: root, encoding: "utf8", env: synEnv() });
   assert.equal(r2.status, 1, r2.stdout);
-  const r3 = spawnSync(process.execPath, ["src/cli.mjs", "prove-window", ALICE, "--from", "zz"], { cwd: root, encoding: "utf8" });
+  const r3 = spawnSync(process.execPath, ["src/cli.mjs", "prove-window", ALICE, "--from", "zz"], { cwd: root, encoding: "utf8", env: synEnv() });
   assert.equal(r3.status, 2);
 });

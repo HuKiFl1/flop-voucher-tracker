@@ -17,7 +17,7 @@ Do not use this tool to claim faucet funds, open compute sessions, broadcast tra
 
 ## Prerequisites
 
-- Node.js 22 or later (`engines.node` is `>=22`).
+- Node.js 22.15 or later (`engines.node` is `>=22.15`; local runtime execution uses `zlib.zstdDecompressSync`).
 - Network access to the public Testnet faucet, voucher index, explorer and miner lists (not needed for `ref`, or for `DEMO=1` demo data).
 - A built UI (`npm run build`) only if you will run the HTTP dashboard (`npm start` / `npm run demo`). The CLI and MCP server do not need a UI build.
 
@@ -68,7 +68,7 @@ flop-voucher-tracker prove-vouchers <ss58> [--receipts <0xid,0xid...>]
 flop-voucher-tracker prove-claim-basis <ss58> [--samples K] [--spacing M] [--remark <block:index>]... [--rpc2 <https url>]
 flop-voucher-tracker prove-window <ss58> [--from <n|0x..>] [--to <n|0x..>] [--span N] [--every-block] [--events] [--link|--no-link] [--extrinsic <block:index>]... [--rpc2 <https url>]
 flop-voucher-tracker claim-remark --action bind|pledge --evm <0x..> --evm-chain-id <n> --nonce <n> [--contract <0x..>] [--note <0x..>]
-flop-voucher-tracker verify <citation.json|-> [--offline] [--metadata <file>] [--rpc <https url>] [--rpc2 <https url>] [--require-sources <n>]
+flop-voucher-tracker verify <citation.json|-> [--offline] [--metadata <file>] [--code <file>] [--chain-spec <file>] [--rpc <https url>] [--rpc2 <https url>] [--require-sources <n>]
 flop-voucher-tracker mcp [--serve]
 ```
 
@@ -508,16 +508,16 @@ Every MCP tool result and every CLI JSON output carries a `provenance` object, s
 }
 ```
 
-**Verify:** `verify_citation` (MCP) or `verify <citation.json|-> [--offline] [--metadata <file>] [--rpc <https url>]` (CLI).
+**Verify:** `verify_citation` (MCP) or `verify <citation.json|-> [--offline] [--metadata <file>] [--code <file>] [--chain-spec <file>] [--rpc <https url>]` (CLI).
 
 1. Offline: the header fields must hash to `block.hash`; every storage key is re-derived from the item (`twox128` pallet/item prefix plus `blake2_128_concat(account_id)`, and the address must decode to `account_id`), never taken from the citation; the trie proof must give exactly `value` (or absence) under `block.state_root`; `decoded` must match the proven bytes; `block.time` must be the proven `Timestamp::Now`. Proof-node order, duplicates and extra nodes do not matter, but a missing node is an incomplete proof, never "absent".
 2. Online (unless `--offline`): re-fetch the header **by hash** and compare its `state_root`, check genesis, check that the canonical hash at that height is the cited hash, and check the node's finalized head is at or above it. The RPC is the one you choose (`FLOP_RPC_URL` or `--rpc`), never the `chain.rpc` written inside the citation.
 
-Verdicts: `valid` (terminal), `invalid` (terminal; names the failed check), `proof_valid_finality_unchecked` (offline, or the RPC failed or answered 429; retry), `not_finalized_on_node` (that node is behind; retry or ask another). CLI exit codes: 0 valid, 1 invalid, 3 retry. A verdict is about the cited block only. A citation of block N says nothing about the balance now; to cite now, prove again.
+Verdicts: `valid` (terminal), `invalid` (terminal; names the failed check), `proof_valid_finality_unchecked` (offline, or the RPC failed or answered 429; retry), `not_finalized_on_node` (that node is behind; retry or ask another), `runtime_unavailable` (no node served the `:code` blob for re-execution; retry or pass `--code`), `chain_spec_unavailable` (no checked chain spec for that genesis; pass `--chain-spec`). CLI exit codes: 0 valid, 1 invalid, 3 retry. A verdict is about the cited block only. A citation of block N says nothing about the balance now; to cite now, prove again.
 
 **Unproven (off-chain or indexer data):** the voucher index (an indexer's copy of the `Assets::Account` voucher balances; since 0.8.0 `prove_vouchers` proves the same numbers, see Voucher proofs), faucet `/limits` and `/health`, explorer transactions and sessions, miner lists, the leaderboard, stored alert state and local event logs. Each of these sources appears in `provenance.data_path.sources[]` with `proven: false`, `proof: null` and a `proof_reason`. `data_path.proven` is `true` only for `prove_balance`, `prove_vouchers` and `verify_citation`.
 
-**Trust that remains.** Finality is taken from the RPC node you verify against; AlephBFT justifications are not checked by this tool. Decoding of `System::Account` is the 80-byte `AccountInfo` layout (nonce, consumers, providers, sufficients, then free, reserved, frozen, flags as u128), pinned to the executing `:code` hash proven at the cited state (`storage_layout` is `known_release` or `unverified` against `KNOWN_CODE_HASHES`). A layout that does not parse, or a cited state whose `:code` cannot be proven, is refused.
+**Trust that remains.** Finality is taken from the RPC node you verify against; AlephBFT justifications are not checked by this tool. Decoding of `System::Account` is the 80-byte `AccountInfo` layout (nonce, consumers, providers, sufficients, then free, reserved, frozen, flags as u128), pinned to the executing `:code` hash proven at the cited state; since 0.13.0 that code is executed locally and its metadata must declare this layout (`storage_layout: verified_by_execution`, see Executed runtime and chain spec). A layout that does not match or parse, a cited state whose `:code` cannot be proven, or a chain spec with `codeSubstitutes` is refused.
 
 
 ### Voucher proofs (0.8.0)
@@ -623,7 +623,7 @@ The live runtime (`flop-testnet` spec 1014042, metadata V14, read 2 Dec 2026) em
 
 With events, `result.gap` is `empty` only when `events.verdict` is `complete_empty` **and** every signed extrinsic from the account is accounted for by the nonce (a plain `system.remark` emits no event, so FLOPCLAIM remarks still need the nonce count); `empty_of_voucher_events` when the events are complete and empty but signed extrinsics are unaccounted; otherwise `not_empty` or `empty_at_proven_blocks_only`. Events mode supersedes the nonce-counted extrinsic set for **credit** coverage: same-block credits, third-party transfers in and out, and calls made through a proxy, multisig or sudo all emit events whoever signed them.
 
-**Verify:** `verify_citation` / `verify <file>` re-check every events proof against its header's `state_root` (keys fixed in code), read the pinned metadata from the node at the pinned block (its `blake2_256` must equal the pin and the runtime version must match, else `invalid`), re-decode every block and recompute `result` exactly. Offline, pass the metadata with `--metadata <file>` (raw SCALE, `0x` hex, a `state_getMetadata` JSON reply, or `.gz` of any; it must hash to the pin) or the verdict is `metadata_unavailable` (retry, never a guess). Get it with `curl -s -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"state_getMetadata","params":["<at>"]}' https://testnet.flop.network > metadata.json`.
+**Verify:** `verify_citation` / `verify <file>` re-check every events proof against its header's `state_root` (keys fixed in code), re-execute each pin's runtime from its `:code` blob (0.13.0; the metadata must equal the pin and the node's must agree, else `invalid`), re-decode every block and recompute `result` exactly. Offline, pass the metadata with `--metadata <file>` (raw SCALE, `0x` hex, a `state_getMetadata` JSON reply, or `.gz` of any; it must hash to the pin) or the verdict is `metadata_unavailable` (retry, never a guess). Get it with `curl -s -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"state_getMetadata","params":["<at>"]}' https://testnet.flop.network > metadata.json`.
 
 **Fail closed.** Each of these makes that block `missing` (so the verdict is `incomplete_proof`, never `complete_empty`): no proof from the node, a proof that does not verify (in a citation: `invalid`), events the pinned metadata cannot decode exactly (unknown pallet or event index, `BitSequence`, a length past the end, one trailing byte), `EventCount` different from the decoded count, no `LastRuntimeUpgrade`, a failed executing-runtime cross-check (0.11.1, below), no metadata pin for the block's spec version, or metadata that lacks the `Ledger`, `Assets` and `Holder` event shapes the classifier relies on. Only metadata V14 is accepted. A runtime upgrade inside the window fails closed as in 0.10.
 
@@ -691,16 +691,50 @@ A swap at M puts the new code in M's state, so it first executes M+1. The events
 
 **Fail closed.** A block is `missing` (verdict `incomplete_proof`, never decoded) when its parent state's `:code` hash is unknown (read failed, pruned state, proof dropped, carried across an unread digest block), when a `:code` change is signalled at the parent but the grandparent is outside the window (a swap at the window start: start one block earlier), when `LastRuntimeUpgrade` changed but the proven `:code` hash did not, or when the metadata for its code hash could not be pinned. A recorded swap is never removed by later evidence. Order independent: reads are keyed by height; two proofs for one header, or two headers at one height, make the citation `invalid`.
 
-**Storage decoders.** `result.events.code.storage_layout` (and `code.storage_layout` on a storage citation) is `known_release` when every executing `:code` hash is one the tracker's Assets / Ledger / `System::Account` decoders were checked against (`KNOWN_CODE_HASHES`: `flop-testnet/1014042`, `flop-testnet/1014047`), else `unverified`, with an `open` line. A swap to an unknown hash does not by itself refuse the cite; the exact-length storage decode and the balance reconciliation at the window ends still have to hold.
+**Storage decoders.** `result.events.code.storage_layout` (and `code.storage_layout` on a storage citation) is `known_release` when every executing `:code` hash is one the tracker's Assets / Ledger / `System::Account` decoders were checked against (`KNOWN_CODE_HASHES`: `flop-testnet/1014042`, `flop-testnet/1014047`), else `unverified`, with an `open` line. A swap to an unknown hash does not by itself refuse the cite; the exact-length storage decode and the balance reconciliation at the window ends still have to hold. 0.13.0 citations instead record `verified_by_execution`: the layouts are checked against the metadata executed from that code, so an unknown hash with the expected layouts is verified and one without is refused (see Executed runtime and chain spec).
 
 **Storage citations (`prove_balance`, `prove_vouchers`, `prove_claim_basis`, window proofs without `events`).** Each cited state pins `blake2_256(:code)` with a storage proof at the same state it reads. On a block whose header carries a `RuntimeEnvironmentUpdated` (`0x08`) digest, the executing hash is the parent's `:code`: storage in N was written by the runtime that executed N, while N's trie already holds the new `:code`. A same-spec swap that still decodes is recorded as `silent_code_swap`; one that changes a layout (the exact-length decoder fails) is refused. A pruned or unreadable `:code` at a cited state is refused: the layout is not pinned. Pre-0.12 citations with no `code` field still verify.
 
 **Not covered (stated).**
-- The wasm is not executed, so "this metadata is what this code serves" is the node's word, pinned by hash and cross-checked on `--rpc2` nodes. Same code gives the same metadata (`Metadata_metadata` is a pure function of the code), so one pin per code hash is enough, and a metadata version change needs a code change.
-- A node running `--wasm-runtime-overrides` or a code substitute serves metadata that need not match on-chain `:code`. Cross-check with a second operator, or verify offline with metadata you hashed yourself (`--metadata`).
+- (0.12.0) The wasm is not executed, so "this metadata is what this code serves" was the node's word. Closed in 0.13.0: see Executed runtime and chain spec.
+- (0.12.0) A node running `--wasm-runtime-overrides` or a code substitute served metadata that need not match on-chain `:code`. 0.13.0 executes `:code` locally and checks `codeSubstitutes` in the chain spec.
 - `digest` mode misses a `:code` write with no digest item (above); `every_block` covers it. A window needs an archive node: a default node prunes state after about 256 blocks, so older windows cannot be cited (the read is named, never guessed), though an existing citation still verifies offline.
 - The `authorize_upgrade` call itself is not read; a swap is detected from the `:code` hash whichever extrinsic wrote it, so the route (`set_code_without_checks` vs `apply_authorized_upgrade`) is not classified.
 - Finality is AlephBFT's: only finalized state is read (no reorgs to wait out), and the node's answer is not a checked justification (unchanged).
+
+### Executed runtime and chain spec (0.13.0)
+
+**The gap (Technocore builders 42226).** Through 0.12.0 the `:code` hash was proven but "this metadata is what that code serves" was the node's word: `state_getMetadata` pinned by hash, cross-checked on other nodes. 0.13.0 derives it from the code itself.
+
+**What runs.** For every executing `:code` hash a citation depends on:
+
+1. The `:code` blob is fetched from any source: a blob you supply (`verify --code <file>`, repeatable: raw, `0x` hex, a `state_getStorage` JSON reply, or `.gz`), else `state_getStorage(0x3a636f6465)` at the proven state on each node in turn. It is accepted only if `blake2_256(blob)` equals the proven `:code` leaf hash; a node serving other bytes is named and skipped. At most 16 MiB.
+2. The blob is decompressed: the `zstd` wrapper (8-byte prefix `52 bc 53 76 46 db 8e 05`) with a 50 MiB bomb limit, or a raw wasm (`\0asm`). Anything else is `bad_blob`.
+3. `Core_version` and `Metadata_metadata` are run in a local wasm executor (V8 `WebAssembly` in a worker thread, 60 s timeout). The host provides only what these two pure calls need: a faithful copy of Substrate's `FreeingBumpHeapAllocator` (`ext_allocator_malloc_version_1` / `ext_allocator_free_version_1`) and the logging functions. Every other `env` import is linked to a stub that throws `missing_host_function` naming the function, so a runtime that needs storage, crypto or anything else for metadata fails closed instead of reading a fake host. Memory is the module's declared minimum plus 2048 pages, the default `:heappages`; allocation past it is `allocator`, not a guess. Traps, timeouts, trailing bytes in the output and metadata without the `meta` magic or not V14 are all refused.
+4. The executed metadata must have the layouts the tracker's fixed decoders assume (`runtime-schema.mjs`): for each storage item a citation reads, the pallet and item prefix, the hashers, the key types and a structural fingerprint of the value type (field and variant names, widths, compact flags; Rust type paths are ignored); for remarks also the extrinsic version, address, signature and extension format and `System` call 7 = `remark_with_event(remark: Vec<u8>)`. A mismatch is `layout_changed` and the cite refuses.
+5. The node's `state_getMetadata` and `state_getRuntimeVersion` at the same state, and those of every `--rpc2` / `FLOP_CROSS_RPC_URLS` node, are cross-checks only: a different metadata hash, `spec_name`, `spec_version` or `transaction_version` is `node_disagrees` and the cite refuses; at verify it is `invalid`.
+
+The executed metadata is the one used for event decoding (`events.metadata[]` pins, now each with `runtime`), and the chain label (`chain.spec_name`, `spec_version`, `transaction_version`, `state_version`) comes from the executed `Core_version` of the code that executed the cited state, so a `set_code` block is labelled with the old runtime, not the new code in its trie. Citations record `code.runtime` (storage citations), `code.runtimes[]` (window proofs, one per executing hash) or per-pin `runtime` (events), each `{code_hash, wasm_hash, metadata_hash, spec_name, spec_version, transaction_version, metadata_source: "local_execution", schema}`, and `storage_layout` is `verified_by_execution`. Executions are cached by code hash only (32 entries), so a cache never crosses a code swap. Live: spec 1014047 executes in about 1.5 s to metadata `0x5996924a…eb04`, the node's and the release pin; the 1014042 code at block 745003 executes to `0x885c58cb…c57c`.
+
+**Chain spec and `codeSubstitutes`.** A node with a `codeSubstitutes` entry runs wasm that is not in state from a given block while `:code`, `LastRuntimeUpgrade` and `spec_version` all still match. Before citing or verifying, the tracker requires a chain spec for the genesis it reads:
+
+- Source: the FLOP Labs release `flop-labs/network` `testnet/v0.1.0-early.1`, file `flop_testnet-918abd58fb16306b.raw.json`, pinned by sha256 `485ecb44635609ab261ea3002c3c9fdc7a5dab38caf28a86f654cadf443893be`. The genesis block is recomputed from its `genesis.raw.top` (state root `0xfdfae2cd…1a86`, empty extrinsics root) and equals the chain's genesis hash `0x918abd58…cfd800`. `codeSubstitutes` is `{}`.
+- `--chain-spec <file>` / `FVT_CHAIN_SPEC` loads another raw spec (it must recompute to its genesis). A non-empty `codeSubstitutes` exits 1 (`code_substitute`); a genesis with no checked spec is `chain_spec_unavailable` (retry, exit 3).
+- The node is also asked `sync_state_genSyncSpec(true)`; a spec with substitutes refuses. The public FLOP node does not expose it (`node_sync_spec: "not_exposed"`, recorded in `chain_spec`).
+
+**Verify.** Online, every recorded runtime is re-executed from a blob the node serves (hash-checked), compared field by field with the record, re-checked against the schema and the chain label, and cross-checked with the node (an unanswered cross-check is noted, not a failure; a different answer is `invalid`). A blob nobody serves is `runtime_unavailable` (retry, exit 3). Offline, pass `--code <file>` to re-execute; without it the record is checked for shape and consistency only and the check says "not re-executed offline". Events decode with the re-executed metadata; offline without `--code` they fall back to `--metadata` hashing to the pin, else `metadata_unavailable`. Citations from 0.11 and 0.12 (no `runtime` records) verify on the legacy path with their old `open` lines.
+
+**Out of scope (each with its assumption).**
+- Executor determinism: we trust V8's wasm semantics and our copy of the Substrate allocator to give the same `Core_version` / `Metadata_metadata` bytes as the node's executor. Both calls are pure; any host call beyond allocator and logging fails closed.
+- `:heappages` is not read: memory is fixed at minimum + 2048 pages. A runtime needing more fails closed (`allocator`); a runtime needing less cannot change the output.
+- Chain-spec source: we trust that the FLOP Labs release file is the spec nodes run. `codeSubstitutes` is not covered by the genesis hash, so it rests on the release (sha256-pinned) and on the node's `sync_state_genSyncSpec` where exposed. A local `--wasm-runtime-overrides` directory on a node is not visible over RPC; the executed metadata no longer depends on it, but that node's own block execution would.
+- Finality is the node's word (AlephBFT justifications are not checked), unchanged.
+- Signature validity is trusted to finalized inclusion: a signed extrinsic in a finalized block is taken as signed by its signer; the signature is not re-checked here (unchanged).
+- `digest` mode assumes every `:code` write deposits a `RuntimeEnvironmentUpdated` digest; `every_block` removes that assumption (unchanged).
+- Window proofs without `events` pin and execute `:code` at their snapshot states only; blocks between two snapshots are covered by the uniform-runtime rule (a runtime upgrade inside the window fails closed), not by per-block execution.
+- Per-block `state_getRuntimeVersion` reads in an events window are a cross-check that flags a block, never a decoder input.
+- The MCP and HTTP verify do not take code blobs; they re-execute from the node. Offline re-execution is CLI `--code` only.
+- Needs Node.js 22.15 or later (`zlib.zstdDecompressSync`); older Node refuses with `bad_runtime`.
 
 ### Data path per tool
 

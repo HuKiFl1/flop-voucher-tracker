@@ -256,7 +256,7 @@ export function foldEvents({ blocks, linked, A, B, pins = [], code = null }) {
     unreconciled_legs: unreconciled,
     reconcile,
     metadata: [...pins].map((p) => ({ ...(p.code_hash ? { code_hash: p.code_hash } : {}), spec_name: p.spec_name, spec_version: p.spec_version, hash: p.hash })).sort((a, b) => a.spec_version - b.spec_version || (a.spec_name < b.spec_name ? -1 : a.spec_name > b.spec_name ? 1 : 0) || ((a.code_hash ?? "") < (b.code_hash ?? "") ? -1 : 1)),
-    code: code ? foldCode({ code, ok, A, B }) : null,
+    code: code ? foldCode({ code, ok, A, B, pins }) : null,
     counts,
     findings: found,
     mentions,
@@ -269,7 +269,7 @@ export function foldEvents({ blocks, linked, A, B, pins = [], code = null }) {
  * and the swaps seen. Pure; sorted; swaps come from detectCodeSwaps and are only
  * ever added to, never cleared, by the fold.
  */
-function foldCode({ code, ok, A, B }) {
+function foldCode({ code, ok, A, B, pins = [] }) {
   const hashes = [...new Set(ok.map((b) => b.code_hash).filter(Boolean))].sort();
   const swaps = [...(code.swaps ?? [])].sort((a, b) => a.block - b.block);
   const decodedBy = {};
@@ -280,7 +280,9 @@ function foldCode({ code, ok, A, B }) {
     mode: code.mode,
     reads: [...(code.reads ?? [])].sort((a, b) => a - b),
     executing_code_hashes: hashes,
-    storage_layout: hashes.length > 0 && hashes.every((h) => Object.values(KNOWN_CODE_HASHES).includes(h)) ? "known_release" : "unverified",
+    // 0.13.0: every pin's metadata came from executing its :code and matched the decoders' schema.
+    storage_layout: pins.length > 0 && pins.every((p) => p.runtime?.metadata_source === "local_execution") && hashes.every((h) => pins.some((p) => p.code_hash === h)) ? "verified_by_execution"
+      : hashes.length > 0 && hashes.every((h) => Object.values(KNOWN_CODE_HASHES).includes(h)) ? "known_release" : "unverified",
     decoded_by: spans,
     swaps,
     silent_swaps: swaps.filter((s) => s.kind === "silent_code_swap" || s.kind === "undeclared_code_change" || s.kind === "code_swap_spec_unobserved").length,
@@ -551,7 +553,11 @@ export function compactCodeProof(block, nodes) {
   const r = codeHashAt(block, proof);
   if (!r.hashed_value) throw new ProofError(":code is stored inline in the trie (state version 0); a proof of it is too large to cite", "bad_value");
   for (const d of dropped) if (d !== r.code_hash) throw new ProofError("the node sent a large trie node that is not the :code value the leaf hashes", "bad_proof");
-  return { proof, code_hash: r.code_hash };
+  // The :code value itself is never needed to prove its hash (0.13.0 fetches the blob
+  // separately to execute it), so it is left out whatever its size.
+  const lean = proof.filter((n) => toHex(blake2_256(fromHex(n))) !== r.code_hash);
+  if (lean.length !== proof.length) codeHashAt(block, lean);
+  return { proof: lean, code_hash: r.code_hash };
 }
 
 /** Header numbers whose post-state :code must be read to pin every block in (A, B]. */

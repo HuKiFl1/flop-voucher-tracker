@@ -23,6 +23,8 @@
 //   --offline skips the RPC; --rpc <https url> checks finality against another node.
 //   Claim-basis and window citations also take --rpc2 <https url> (extra node) and --require-sources N (distinct nodes that must confirm).
 //   Events window citations offline need --metadata <file> (raw, 0x hex, a state_getMetadata JSON reply, or .gz of any) hashing to the pin.
+//   0.13.0: --code <file> re-executes a cited runtime offline (its own Metadata_metadata); --chain-spec <file> (or
+//   FVT_CHAIN_SPEC) supplies a raw chain spec for a chain whose spec is not pinned (codeSubstitutes must be empty).
 //   Exit codes: 0 valid, 1 invalid, 3 proof valid but finality unchecked / not yet finalized on that node / metadata unavailable.
 // flop-voucher-tracker mcp [--serve]             — stdio MCP server (read-only, keyless).
 // Read-only and keyless: never opens a session or spends FLOP.
@@ -48,7 +50,7 @@ const usage = () => {
     "  flop-voucher-tracker prove-claim-basis <ss58> [--samples K] [--spacing M] [--remark <block:index>]... [--rpc2 <https url>]",
     "  flop-voucher-tracker prove-window <ss58> [--from <n|0x..>] [--to <n|0x..>] [--span N] [--every-block] [--events [--code-every-block]] [--link|--no-link] [--extrinsic <block:index>]... [--rpc2 <https url>]",
     "  flop-voucher-tracker claim-remark --action bind|pledge --evm <0x..> --evm-chain-id <n> --nonce <n> [--contract <0x..>] [--note <0x..>]",
-    "  flop-voucher-tracker verify <citation.json|-> [--offline] [--metadata <file>] [--rpc <https url>] [--rpc2 <https url>] [--require-sources <n>]",
+    "  flop-voucher-tracker verify <citation.json|-> [--offline] [--code <file>]... [--metadata <file>] [--chain-spec <file>] [--rpc <https url>] [--rpc2 <https url>] [--require-sources <n>]",
     "  flop-voucher-tracker mcp [--serve]",
     "",
     "  --others  treat the addresses as not yours (skip the self-pay check between them)",
@@ -60,7 +62,7 @@ const usage = () => {
     "  prove-claim-basis  K voucher samples at K finalized blocks (sizing = window minimum) plus optional proven FLOPCLAIM remarks; read-only",
     "  prove-window  proven absence across a block window: range proofs of Ledger::Credits at two (or every) finalized state roots, linked headers, nonce-counted signed extrinsics; --events adds System::Events proofs at every block (credits that land and settle between samples); read-only",
     "  claim-remark  builds a FLOPCLAIM payload for you to submit yourself; no network, never signs",
-    "  verify    exit 0 valid, 1 invalid, 3 proof valid but finality unchecked or not finalized on that node",
+    "  verify    exit 0 valid, 1 invalid, 3 retry: finality unchecked, not finalized on that node, metadata / runtime / chain spec unavailable",
     "  mcp       stdio MCP server (read-only). Prints help on a terminal; pass --serve to force stdio.",
   ].join("\n"));
 }
@@ -82,7 +84,7 @@ if (cmd === "mcp") {
     return i >= 0 ? args[i + 1] : null;
   }
   // Flags that take a value; their values are never read as addresses.
-  const VALUE_FLAGS = new Set(["--model", "--origin", "--newcomer", "--rpc", "--rpc2", "--receipts", "--samples", "--spacing", "--remark", "--require-sources", "--action", "--evm", "--evm-chain-id", "--nonce", "--contract", "--note", "--genesis", "--from", "--to", "--span", "--extrinsic", "--metadata"]);
+  const VALUE_FLAGS = new Set(["--model", "--origin", "--newcomer", "--rpc", "--rpc2", "--receipts", "--samples", "--spacing", "--remark", "--require-sources", "--action", "--evm", "--evm-chain-id", "--nonce", "--contract", "--note", "--genesis", "--from", "--to", "--span", "--extrinsic", "--metadata", "--code", "--chain-spec"]);
   const multi = (name) => args.flatMap((a, i) => (a === name && args[i + 1] != null ? String(args[i + 1]).split(",") : [])).filter(Boolean);
   const positional = args.filter((a, i) => !a.startsWith("--") && !VALUE_FLAGS.has(args[i - 1]));
   const addresses = positional.join(",");
@@ -90,6 +92,13 @@ if (cmd === "mcp") {
   const intFlag = (name) => { const v = flag(name); if (v == null) return undefined; if (!/^\d+$/.test(v)) { console.log(JSON.stringify({ error: `${name} must be a whole number` })); process.exit(2); } return Number(v); };
 
   const base = defaultConfig();
+  // 0.13.0: --chain-spec <raw chain spec file> (or FVT_CHAIN_SPEC) for a chain whose spec is not pinned;
+  // a spec with codeSubstitutes is refused here (exit 1).
+  if (flag("--chain-spec")) base.chainSpecFile = flag("--chain-spec");
+  if (base.chainSpecFile) {
+    try { (await import("./chain-spec.mjs")).registerChainSpec((await import("node:fs")).readFileSync(base.chainSpecFile), { source: "--chain-spec file" }); base.chainSpecFile = null; }
+    catch (e) { console.log(JSON.stringify({ error: `--chain-spec: ${e.message}`, code: e.code ?? null })); process.exit(e.code === "code_substitute" ? 1 : 2); }
+  }
   if (sub === "prove") {
     const app = createApp({ ...base, pollMs: 0 });
     try {
@@ -163,7 +172,21 @@ if (cmd === "mcp") {
       }
       catch (e) { console.log(JSON.stringify({ error: `--metadata: ${e.message}` })); process.exit(2); }
     }
-    const out = await app.verify(citation, { offline: args.includes("--offline"), rpcUrl, rpcUrls, requireSources, metadata });
+    // 0.13.0: --code <file> (repeatable): a :code blob (raw bytes, 0x hex, or a state_getStorage JSON reply)
+    // to re-execute offline; it is only used if its blake2_256 is a proven executing :code hash.
+    const code = [];
+    for (const [i, a] of args.entries()) {
+      if (a !== "--code" || args[i + 1] == null) continue;
+      try {
+        let raw = readFileSync(args[i + 1]);
+        if (raw[0] === 0x1f && raw[1] === 0x8b) raw = (await import("node:zlib")).gunzipSync(raw);
+        const head = raw.subarray(0, 8).toString("latin1");
+        if (/^\s*\{/.test(head)) { const j = JSON.parse(raw.toString("utf8")); raw = Buffer.from(String(j.result ?? j).replace(/^0x/i, ""), "hex"); }
+        else if (/^\s*0x/i.test(head)) raw = Buffer.from(raw.toString("utf8").trim().replace(/^0x/i, ""), "hex");
+        code.push(raw);
+      } catch (e) { console.log(JSON.stringify({ error: `--code: ${e.message}` })); process.exit(2); }
+    }
+    const out = await app.verify(citation, { offline: args.includes("--offline"), rpcUrl, rpcUrls, requireSources, metadata, code });
     console.log(JSON.stringify(out, null, 2));
     process.exit(out.verdict === "valid" ? 0 : out.verdict === "invalid" ? 1 : 3);
   } else if (sub === "ref") {

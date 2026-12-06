@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.13.0
+
+- Metadata from the code, not the node (Technocore builders 42226). For every executing `:code` hash a citation depends on, the blob is fetched (node `state_getStorage` at the proven state, or `verify --code <file>`), accepted only if `blake2_256` equals the proven `:code` leaf, decompressed (zstd with the 8-byte prefix, 50 MiB bomb limit, 16 MiB blob cap), and `Core_version` + `Metadata_metadata` run in a local wasm executor (`src/runtime-exec.mjs`, `src/runtime-worker.mjs`: V8 `WebAssembly` in a worker, 60 s timeout, a faithful copy of Substrate's `FreeingBumpHeapAllocator`, logging; every other host import throws `missing_host_function`). Memory is the declared minimum plus 2048 pages; a declared minimum over 1 GiB is refused.
+- The executed metadata decodes events (`events.metadata[]` pins gain `runtime`) and must declare the storage layouts, hashers, key types and remark call the fixed decoders assume (`src/runtime-schema.mjs`; structural fingerprints, type paths ignored), per citation kind; else `layout_changed` refuses. `storage_layout` becomes `verified_by_execution`. A test pins every hard-coded storage prefix to the schema.
+- The node's `state_getMetadata` / `state_getRuntimeVersion` (and every `--rpc2` node's) are cross-checks only: a different metadata hash, spec or `transaction_version` refuses the cite (`node_disagrees`) and makes verify `invalid`.
+- Chain label from the executed `Core_version` of the code that executed the cited state; `chain.transaction_version` recorded. Fixes a `set_code` block being labelled with the new code's spec.
+- Remarks: the remark block's executing `:code` is pinned and executed; the extrinsic format and `System` call 7 come from its metadata instead of being assumed.
+- `codeSubstitutes`: the FLOP Testnet release chain spec is pinned by sha256 and its genesis recomputed from `raw.top` (matches `0x918abd58…cfd800`); `codeSubstitutes` is `{}`. A spec with substitutes (published, `--chain-spec` / `FVT_CHAIN_SPEC`, or a node's `sync_state_genSyncSpec`) fails hard; an unknown genesis is `chain_spec_unavailable` (retry).
+- Verify re-executes every recorded runtime (online from the node, offline with `--code`); a blob nobody serves is `runtime_unavailable` (retry). Retry verdicts are returned only after every other check, so an invalid citation is always `invalid`. Runtime records are matched by code hash in any order.
+- Caches are content-addressed by code hash (never across a swap); the node cross-check cache is per RPC object. `:code` proofs always drop the value node.
+- Back compat: 0.11 / 0.12 citations verify on the legacy path. Needs Node.js 22.15+ (`zlib.zstdDecompressSync`). Self-review: `docs/self-review-0.13.0.md`.
+
 ## 0.12.0
 
 - Decoder keyed by the executing runtime code, from the Technocore builders review (42211, answered in 42214). Stock FRAME rewrites `System::LastRuntimeUpgrade` only when `spec_version` rises or `spec_name` changes, so `set_code_without_checks` (or `apply_authorized_upgrade` after `authorize_upgrade_without_checks`) can swap `:code` at an unchanged spec while every version read still agrees, and metadata keyed on spec decodes events with the wrong encoder. Event metadata is now keyed by `blake2_256(:code)` at the parent state of each block (the `state_root` in header N-1), read with a storage proof. `spec_name/spec_version` is a label only.

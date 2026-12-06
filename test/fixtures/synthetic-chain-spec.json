@@ -1,0 +1,15 @@
+{
+  "name": "Synthetic",
+  "id": "synthetic",
+  "chainType": "Development",
+  "genesis": {
+    "raw": {
+      "top": {
+        "0x3a636f6465": "0x73796e7468657469632067656e657369732072756e74696d65",
+        "0x73796e7468657469633a3a6d61726b6572": "0x7631"
+      },
+      "childrenDefault": {}
+    }
+  },
+  "codeSubstitutes": {}
+}
